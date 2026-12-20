@@ -39,3 +39,91 @@ def test_experiments_dry_run_smoke(tmp_path):
 
     r6 = _run_exp("build_artifacts.py", "--allow-synthetic")
     assert r6.returncode == 0, r6.stderr
+
+
+def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
+    import json
+    import pandas as pd
+    from cascade_qos.tiers.cascade import CascadeController
+
+    assert hasattr(CascadeController, "decide_with_caches")
+
+    runs_dir = tmp_path / "runs"
+
+    r_tune = _run_exp("run_stage4_tuning.py", "--dry-run", "--runs-dir", str(runs_dir))
+    assert r_tune.returncode == 0, r_tune.stderr
+    grid_csv = runs_dir / "stage4_calibration_grid.csv"
+    locked_json = runs_dir / "stage4_locked_params.json"
+    assert grid_csv.exists()
+    assert locked_json.exists()
+    grid_df = pd.read_csv(grid_csv)
+    assert not bool(grid_df["is_synthetic_data"].any())
+
+    r_test = _run_exp(
+        "run_stage4_cascade_test.py",
+        "--dry-run",
+        "--runs-dir",
+        str(runs_dir),
+        "--locked-params",
+        str(locked_json),
+    )
+    assert r_test.returncode == 0, r_test.stderr
+    test_csv = runs_dir / "stage4_cloud_iaas_test.csv"
+    para_csv = runs_dir / "stage4_cloud_iaas_paraphrase_ablation.csv"
+    assert test_csv.exists()
+    assert para_csv.exists()
+    test_df = pd.read_csv(test_csv)
+    assert not bool(test_df["is_synthetic_data"].any())
+    assert "laya" not in set(test_df["tier_used"].astype(str))
+
+    r_drift = _run_exp(
+        "run_stage4_wsdream2_drift.py",
+        "--dry-run",
+        "--runs-dir",
+        str(runs_dir),
+        "--locked-params",
+        str(locked_json),
+    )
+    assert r_drift.returncode == 0, r_drift.stderr
+    drift_csv = runs_dir / "stage4_wsdream2_real_drift.csv"
+    assert drift_csv.exists()
+    drift_df = pd.read_csv(drift_csv)
+    assert not bool(drift_df["is_synthetic_data"].any())
+    assert "laya" not in set(drift_df["tier"].astype(str))
+    assert all("laya" not in str(t) for t in drift_df["tiers_json"])
+
+    r_stab = _run_exp("run_stage4_stability.py", "--dry-run", "--runs-dir", str(runs_dir))
+    assert r_stab.returncode == 0, r_stab.stderr
+    stab_csv = runs_dir / "stage4_cloud_iaas_stability.csv"
+    assert stab_csv.exists()
+    stab_df = pd.read_csv(stab_csv)
+    assert not bool(stab_df["is_synthetic_data"].any())
+
+    if (PROJECT_ROOT / "results" / "runs" / "stage1_cloud_iaas_baselines.csv").exists():
+        r_fig = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "cascade_qos.analysis.stage_figures",
+                "--runs-dir",
+                str(PROJECT_ROOT / "results" / "runs"),
+                "--figures-dir",
+                str(tmp_path / "fig_s"),
+                "--tables-dir",
+                str(tmp_path / "tab_s"),
+                "--paper-figures-dir",
+                str(tmp_path / "fig_p"),
+                "--paper-tables-dir",
+                str(tmp_path / "tab_p"),
+                "--dpi",
+                "100",
+            ],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_fig.returncode == 0, r_fig.stderr
+        assert (tmp_path / "fig_p" / "fig5_wsdream2_real_drift.png").exists()
+        assert (tmp_path / "tab_p" / "table3_drift_summary.tex").exists()
+

@@ -225,7 +225,10 @@ def build_cloud_iaas_catalog(
     df = pd.DataFrame(all_rows).drop_duplicates(subset=[SERVICE_ID_COL]).set_index(SERVICE_ID_COL, drop=False)
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(out_p, index=False)
+    try:
+        df.to_parquet(out_p, index=False)
+    except ImportError:
+        pass
     return df
 
 
@@ -237,10 +240,13 @@ def load_cloud_iaas(
     d = Path(data_dir)
     proc = Path(processed_path) if processed_path else d / "processed" / "cloud_iaas.parquet"
     if proc.exists() and not force_rebuild:
-        df = pd.read_parquet(proc)
-        if SERVICE_ID_COL in df.columns:
-            df = df.set_index(SERVICE_ID_COL, drop=False)
-        return df
+        try:
+            df = pd.read_parquet(proc)
+            if SERVICE_ID_COL in df.columns:
+                df = df.set_index(SERVICE_ID_COL, drop=False)
+            return df
+        except ImportError:
+            pass
     return build_cloud_iaas_catalog(raw_dir=d / "raw" / "cloud_iaas", out_path=proc)
 
 

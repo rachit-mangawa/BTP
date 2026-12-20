@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Dict, Optional
+from typing import TYPE_CHECKING, Dict, Optional
 
 from cascade_qos.mcdm.dispatch import score_pool
 from cascade_qos.tiers.tier0_index import SemanticIndex
 from cascade_qos.tiers.tier2_llm import AgentController, new_record_id
 from cascade_qos.tiers.validation import validate_agent_output
 from cascade_qos.types import CandidatePool, CascadeDecision, PoolPerception, System1Model
+
+if TYPE_CHECKING:
+    from cascade_qos.tiers.tier1_cache import Tier1DecisionCache
+    from cascade_qos.tiers.tier2_llm import Tier2LLMCache
 
 
 class CascadeController:
@@ -188,4 +192,166 @@ class CascadeController:
             tier="llm",
             tier1_confidence=prop.confidence,
             routing_overhead_seconds=t0_elapsed + t1_elapsed,
+        )
+
+    def decide_with_caches(
+        self,
+        query: str,
+        pool: CandidatePool,
+        t1_cache: Optional[Tier1DecisionCache] = None,
+        t2_cache: Optional[Tier2LLMCache] = None,
+        strategy_override: Optional[str] = None,
+        *,
+        schema_hash_str: str = "",
+        llm_provider: str = "",
+        llm_model: str = "",
+        reasoner_mode: str = "DirectWeightReasoner",
+        llm_temperature: float = 0.0,
+        tier1_label: str = "decision",
+        allow_write_back: bool = True,
+        use_memory: bool = False,
+    ) -> CascadeDecision:
+        """Route query through Tier 0 -> Tier 1 (cached or live) -> Tier 2 (cached or live) -> MCDM."""
+        t0 = time.perf_counter()
+        attrs = list(pool.attribute_cols)
+        tool_menu = self.agent_controller.tool_menu
+
+        if self.semantic_index is not None:
+            hit = self.semantic_index.query(
+                query,
+                similarity_threshold=self.similarity_threshold,
+                expected_attributes=attrs,
+            )
+            if hit is not None:
+                dec = self._try_fast_tier(
+                    query, pool, hit.weights, hit.strategy, "index", None, strategy_override, t0
+                )
+                if dec is not None:
+                    return dec
+
+        t_t0_end = time.perf_counter()
+        t0_elapsed = t_t0_end - t0
+
+        if t1_cache is not None:
+            pred1 = t1_cache.predict(self.system1_model, query, attrs, tool_menu, schema_hash_str)
+            p1_weights, p1_strategy, p1_conf = pred1.weights, pred1.strategy, pred1.confidence
+            t1_lat_s = pred1.latency_ms / 1000.0
+        else:
+            prop = self.system1_model.predict_intent(query, attrs, tool_menu)
+            t1_overhead = float(getattr(self.system1_model, "last_overhead_seconds", 0.0))
+            t1_lat_s = max(0.0, (time.perf_counter() - t_t0_end) - t1_overhead)
+            p1_weights, p1_strategy, p1_conf = prop.weights, prop.strategy, prop.confidence
+
+        if p1_conf >= self.confidence_threshold:
+            val = validate_agent_output(
+                {"weights": p1_weights, "strategy": p1_strategy, "justification": f"{tier1_label}_fast_tier"},
+                query,
+                attrs,
+                tool_menu,
+            )
+            if not val.fallback_triggered:
+                eff_strat = strategy_override or val.strategy
+                t_score0 = time.perf_counter()
+                ranking = score_pool(pool, val.weights, eff_strat)
+                score_elapsed = time.perf_counter() - t_score0
+                if (
+                    allow_write_back
+                    and self.semantic_index is not None
+                    and self.write_back_tier1
+                    and p1_conf >= self.write_back_confidence_threshold
+                ):
+                    self.semantic_index.add(query, val.weights, eff_strat)
+                return CascadeDecision(
+                    record_id=new_record_id(),
+                    task_description=query,
+                    perception=self._empty_perception(pool),
+                    weights=val.weights,
+                    strategy=eff_strat,
+                    justification=val.justification,
+                    fallback_triggered=False,
+                    fallback_reason=None,
+                    ranking=ranking,
+                    latency_seconds=max(0.0, t0_elapsed + t1_lat_s + score_elapsed),
+                    api_calls=0,
+                    raw_llm_text=None,
+                    tier=tier1_label,
+                    tier1_confidence=p1_conf,
+                    routing_overhead_seconds=t0_elapsed,
+                )
+
+        if t2_cache is not None:
+            pred2 = t2_cache.predict(
+                self.agent_controller,
+                query,
+                pool,
+                llm_provider,
+                llm_model,
+                reasoner_mode,
+                schema_hash_str,
+                llm_temperature,
+                strategy_override=strategy_override,
+            )
+            eff_strat = strategy_override or pred2.strategy
+            t_score0 = time.perf_counter()
+            ranking = score_pool(pool, pred2.weights, eff_strat)
+            score_elapsed = time.perf_counter() - t_score0
+            t2_lat_s = pred2.latency_ms / 1000.0
+            weights2 = pred2.weights
+            fb2 = pred2.fallback_triggered
+            fb_reason2 = "cached_fallback" if fb2 else None
+            in_tok2, out_tok2 = pred2.input_tokens, pred2.output_tokens
+            api_calls2 = 1
+            rec_id = new_record_id()
+            perc = self._empty_perception(pool)
+            just = "cached_tier2"
+            raw_txt = None
+        else:
+            with self._tier2_lock:
+                llm_dec = self.agent_controller.decide(
+                    query,
+                    pool,
+                    strategy_override=strategy_override,
+                    use_memory=use_memory,
+                    use_cache=False,
+                )
+            t2_overhead = (
+                float(getattr(self.agent_controller.backend, "last_overhead_seconds", 0.0))
+                if llm_dec.api_calls > 0
+                else 0.0
+            )
+            t2_lat_s = max(0.0, llm_dec.latency_seconds - t2_overhead)
+            eff_strat = llm_dec.strategy
+            ranking = llm_dec.ranking
+            score_elapsed = 0.0
+            weights2 = llm_dec.weights
+            fb2 = llm_dec.fallback_triggered
+            fb_reason2 = llm_dec.fallback_reason
+            in_tok2, out_tok2 = llm_dec.prompt_tokens, llm_dec.completion_tokens
+            api_calls2 = llm_dec.api_calls
+            rec_id = llm_dec.record_id
+            perc = llm_dec.perception
+            just = llm_dec.justification
+            raw_txt = llm_dec.raw_llm_text
+
+        if allow_write_back and self.semantic_index is not None and self.allow_tier2_write_back and not fb2:
+            self.semantic_index.add(query, weights2, eff_strat)
+
+        return CascadeDecision(
+            record_id=rec_id,
+            task_description=query,
+            perception=perc,
+            weights=weights2,
+            strategy=eff_strat,
+            justification=just,
+            fallback_triggered=fb2,
+            fallback_reason=fb_reason2,
+            ranking=ranking,
+            latency_seconds=max(0.0, t0_elapsed + t1_lat_s + t2_lat_s + score_elapsed),
+            api_calls=api_calls2,
+            raw_llm_text=raw_txt,
+            prompt_tokens=in_tok2,
+            completion_tokens=out_tok2,
+            tier="llm",
+            tier1_confidence=p1_conf,
+            routing_overhead_seconds=t0_elapsed + t1_lat_s,
         )
