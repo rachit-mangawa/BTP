@@ -61,7 +61,10 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
     assert not bool(grid_df["allow_tier2_write_back"].any())
     locked_data = json.loads(locked_json.read_text(encoding="utf-8"))
     assert locked_data["allow_tier2_write_back"] is False
+    assert "tau_write_crc_alpha_005" in locked_data
     assert "tau_t1_cost_matched" in locked_data
+    assert locked_data["n_train_families"] >= 1
+    assert locked_data["n_cal_families"] >= 1
 
     r_test = _run_exp(
         "run_stage4_cascade_test.py",

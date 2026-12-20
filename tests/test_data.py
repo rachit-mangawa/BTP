@@ -239,7 +239,9 @@ def test_cloud_iaas_tasks_and_lookup_fallback(tmp_path):
 
 
 def test_family_disjoint_split_has_zero_overlap():
-    from cascade_qos.data.tasks import CLOUD_IAAS_SPLITS
+    from scipy.optimize import linprog
+
+    from cascade_qos.data.tasks import CLOUD_IAAS_LOOKUP_TABLE, CLOUD_IAAS_SPLITS
     from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
     assert set(CLOUD_IAAS_SPLITS.keys()) == {"train", "cal", "test"}
@@ -257,6 +259,11 @@ def test_family_disjoint_split_has_zero_overlap():
     assert all(not t.is_ood for t in CLOUD_IAAS_SPLITS["cal"])
     assert any(t.is_ood for t in CLOUD_IAAS_SPLITS["test"])
 
+    cols = list(CLOUD_IAAS_ATTRIBUTE_COLUMNS)
+    a_hull = np.column_stack([[CLOUD_IAAS_LOOKUP_TABLE[k][c] for c in cols] for k in CLOUD_IAAS_LOOKUP_TABLE])
+    a_eq = np.vstack([a_hull, np.ones((1, a_hull.shape[1]))])
+    c_obj = np.zeros(a_hull.shape[1])
+
     for split_name, tasks in CLOUD_IAAS_SPLITS.items():
         for t in tasks:
             assert t.family_id, f"{t.task_key} in {split_name} missing family_id"
@@ -264,4 +271,8 @@ def test_family_disjoint_split_has_zero_overlap():
             assert set(t.weights.keys()) == set(CLOUD_IAAS_ATTRIBUTE_COLUMNS)
             assert all(v >= 0.0 for v in t.weights.values())
             assert sum(t.weights.values()) == pytest.approx(1.0)
+            if t.is_ood:
+                b_eq = np.array([t.weights[c] for c in cols] + [1.0])
+                lp_res = linprog(c_obj, A_eq=a_eq, b_eq=b_eq, bounds=(0, None), method="highs")
+                assert not lp_res.success, f"OOD task {t.task_key} lies inside CLOUD_IAAS_LOOKUP_TABLE convex hull"
 
