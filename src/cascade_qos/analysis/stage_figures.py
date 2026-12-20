@@ -1567,10 +1567,10 @@ def export_no_query_untouched_table(
         {
             "Regime": raw_df["regime"],
             "Queries": raw_df["n_queries"].astype(str),
-            "Valid Weights (%)": raw_df["valid_weight_vectors_pct"].map(lambda v: f"{v:.2f}"),
-            "Det. Fallback (%)": raw_df["deterministic_fallback_pct"].map(lambda v: f"{v:.2f}"),
-            "Max Query Regret": raw_df["max_single_query_regret"].map(lambda v: f"{v:.4f}"),
-            "P99 Latency (ms)": raw_df["p99_latency_ms"].map(lambda v: f"{v:.1f}"),
+            "Valid Weights (%)": raw_df["valid_weight_vectors_pct"].map(lambda v: "—" if pd.isna(v) else f"{v:.2f}"),
+            "Det. Fallback (%)": raw_df["deterministic_fallback_pct"].map(lambda v: "—" if pd.isna(v) else f"{v:.2f}"),
+            "Max Query Regret": raw_df["max_single_query_regret"].map(lambda v: "—" if pd.isna(v) else f"{v:.4f}"),
+            "P99 Latency (ms)": raw_df["p99_latency_ms"].map(lambda v: "—" if pd.isna(v) else f"{v:.1f}"),
         }
     )
     t4_csv = out_dir / "table4_no_query_untouched.csv"

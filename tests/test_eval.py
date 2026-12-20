@@ -501,3 +501,13 @@ def test_build_no_query_untouched_table_and_export(tmp_path):
     written = export_no_query_untouched_table(regimes, tmp_path)
     assert any(p.name == "table4_no_query_untouched.tex" and p.exists() for p in written)
     assert (tmp_path / "table4_no_query_untouched.csv").exists()
+
+    # Missing telemetry columns must yield NaN rather than silently reporting 100% compliance / 0 regret
+    import math
+    missing_tbl = build_no_query_untouched_table({"missing_cols": pd.DataFrame({"task_key": ["t1", "t2"]})})
+    row = missing_tbl.iloc[0]
+    assert row["n_queries"] == 2
+    assert math.isnan(row["valid_weight_vectors_pct"])
+    assert math.isnan(row["deterministic_fallback_pct"])
+    assert math.isnan(row["max_single_query_regret"])
+    assert math.isnan(row["p99_latency_ms"])

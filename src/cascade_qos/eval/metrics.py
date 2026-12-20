@@ -822,10 +822,10 @@ def build_no_query_untouched_table(records_by_regime: Dict[str, pd.DataFrame]) -
                 {
                     "regime": regime,
                     "n_queries": 0,
-                    "valid_weight_vectors_pct": 0.0,
-                    "deterministic_fallback_pct": 0.0,
-                    "max_single_query_regret": 0.0,
-                    "p99_latency_ms": 0.0,
+                    "valid_weight_vectors_pct": float("nan"),
+                    "deterministic_fallback_pct": float("nan"),
+                    "max_single_query_regret": float("nan"),
+                    "p99_latency_ms": float("nan"),
                 }
             )
             continue
@@ -837,18 +837,19 @@ def build_no_query_untouched_table(records_by_regime: Dict[str, pd.DataFrame]) -
         elif "weights_json" in df.columns:
             valid_pct = float(df["weights_json"].map(_is_valid_weights_json).mean() * 100.0)
         else:
-            valid_pct = 100.0
+            valid_pct = float("nan")
 
         if "fallback_triggered" in df.columns:
             fb_pct = float(df["fallback_triggered"].astype(bool).mean() * 100.0)
         elif "deterministic_fallback" in df.columns:
             fb_pct = float(df["deterministic_fallback"].astype(bool).mean() * 100.0)
         else:
-            fb_pct = 0.0
+            fb_pct = float("nan")
 
-        max_reg = float(pd.to_numeric(df["regret"], errors="coerce").max()) if "regret" in df.columns else 0.0
-        if np.isnan(max_reg):
-            max_reg = 0.0
+        if "regret" in df.columns:
+            max_reg = float(pd.to_numeric(df["regret"], errors="coerce").max())
+        else:
+            max_reg = float("nan")
 
         if "latency_ms" in df.columns:
             lat_ms = pd.to_numeric(df["latency_ms"], errors="coerce").dropna().to_numpy(dtype=float)
@@ -856,7 +857,7 @@ def build_no_query_untouched_table(records_by_regime: Dict[str, pd.DataFrame]) -
             lat_ms = pd.to_numeric(df["latency_seconds"], errors="coerce").dropna().to_numpy(dtype=float) * 1000.0
         else:
             lat_ms = np.array([], dtype=float)
-        _, _, p99_ms = latency_p50_p95_p99(lat_ms)
+        p99_ms = latency_p50_p95_p99(lat_ms)[2] if len(lat_ms) > 0 else float("nan")
 
         rows.append(
             {
