@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 from cascade_qos.analysis.figures import CANVAS, GRID, INK, apply_publication_style
-from cascade_qos.eval.metrics import bootstrap_ci
+from cascade_qos.eval.metrics import bootstrap_ci, build_no_query_untouched_table
 
 OKABE_ITO = {
     "global_fixed": "#D55E00",
@@ -1535,7 +1535,62 @@ def export_paper_tables(
         encoding="utf-8",
     )
     written.append(t3_tex)
+
+    regimes: Dict[str, pd.DataFrame] = {}
+    if not s4_df.empty:
+        if "pass_kind" in s4_df.columns:
+            cold_df = s4_df[s4_df["pass_kind"] == "cold"]
+            warm_df = s4_df[s4_df["pass_kind"] == "warm"]
+            if not cold_df.empty:
+                regimes["Stable (Cold)"] = cold_df
+            if not warm_df.empty:
+                regimes["Stable (Warm)"] = warm_df
+        else:
+            regimes["Stable"] = s4_df
+    if not para_df.empty:
+        regimes["Paraphrased"] = para_df
+    if not dr_df.empty:
+        regimes["WS-DREAM #2 Drift"] = dr_df
+    if regimes:
+        written.extend(export_no_query_untouched_table(regimes, out_dir))
     return written
+
+
+def export_no_query_untouched_table(
+    records_by_regime: Dict[str, pd.DataFrame],
+    out_dir: Path,
+) -> List[Path]:
+    """Export the 'No Query Left Untouched' compliance table as CSV and LaTeX."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_df = build_no_query_untouched_table(records_by_regime)
+    disp_df = pd.DataFrame(
+        {
+            "Regime": raw_df["regime"],
+            "Queries": raw_df["n_queries"].astype(str),
+            "Valid Weights (%)": raw_df["valid_weight_vectors_pct"].map(lambda v: f"{v:.2f}"),
+            "Det. Fallback (%)": raw_df["deterministic_fallback_pct"].map(lambda v: f"{v:.2f}"),
+            "Max Query Regret": raw_df["max_single_query_regret"].map(lambda v: f"{v:.4f}"),
+            "P99 Latency (ms)": raw_df["p99_latency_ms"].map(lambda v: f"{v:.1f}"),
+        }
+    )
+    t4_csv = out_dir / "table4_no_query_untouched.csv"
+    t4_tex = out_dir / "table4_no_query_untouched.tex"
+    disp_df.to_csv(t4_csv, index=False)
+    t4_tex.write_text(
+        _bold_best_latex(
+            disp_df,
+            {
+                "Regime": None,
+                "Queries": None,
+                "Valid Weights (%)": True,
+                "Det. Fallback (%)": False,
+                "Max Query Regret": False,
+                "P99 Latency (ms)": False,
+            },
+        ),
+        encoding="utf-8",
+    )
+    return [t4_tex]
 
 
 def build_paper_artifacts(

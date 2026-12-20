@@ -369,3 +369,135 @@ def test_mcdm_oracle_uses_common_utility_scale(synthetic_qws_normalized):
     crafted_pool = CandidatePool(crafted_df, ["a", "b"])
     u_crafted = best_per_pool_oracle_utility(crafted_pool, {"a": 0.5, "b": 0.5}, ["a", "b"])
     assert u_crafted == pytest.approx(0.6)
+
+
+def test_pareto_hypervolume_uses_locked_nadir():
+    import numpy as np
+    from cascade_qos.eval.metrics import pareto_hypervolume
+
+    nadir = (0.10, 0.30, 1000.0)  # locked (regret, cost_per_1k, p95_ms)
+    hv1 = pareto_hypervolume(np.array([[0.01, 0.05, 50.0]]), nadir)
+    hv2 = pareto_hypervolume(np.array([[0.01, 0.05, 50.0], [0.09, 0.25, 900.0]]), nadir)
+    assert hv2 >= hv1 > 0.0
+    # Adding a dominated point must not change hypervolume
+    hv3 = pareto_hypervolume(np.array([[0.01, 0.05, 50.0], [0.05, 0.20, 500.0]]), nadir)
+    assert hv3 == pytest.approx(hv1)
+    # Point outside nadir contributes zero
+    assert pareto_hypervolume(np.array([[0.20, 0.05, 50.0]]), nadir) == 0.0
+    assert pareto_hypervolume(np.empty((0, 3)), nadir) == 0.0
+
+
+def test_holm_bonferroni_monotonic():
+    from cascade_qos.eval.metrics import holm_bonferroni
+
+    adj = holm_bonferroni([0.001, 0.04, 0.03])
+    assert adj[0] <= adj[2] <= adj[1]
+    assert all(0.0 <= p <= 1.0 for p in adj)
+    assert holm_bonferroni([]) == []
+
+
+def test_compute_regret_vector_and_composite_profiles():
+    from cascade_qos.eval.metrics import composite_regret_profiles, compute_regret_vector
+
+    vec = compute_regret_vector(
+        quality_regret=0.05,
+        cost_usd_per_1k=0.15,
+        oracle_cost_usd_per_1k=0.05,
+        latency_ms=250.0,
+        sla_latency_ms=200.0,
+        escalation_regret=0.02,
+        cache_poison_regret=0.01,
+        drift_regret=0.03,
+        instability_regret=0.04,
+        mcdm_operator_regret=0.01,
+    )
+    expected_keys = {
+        "selection_quality_regret",
+        "cost_regret",
+        "latency_sla_regret",
+        "routing_escalation_regret",
+        "cache_poisoning_regret",
+        "drift_regret",
+        "instability_missingness_regret",
+        "mcdm_operator_regret",
+    }
+    assert set(vec.keys()) == expected_keys
+    assert vec["selection_quality_regret"] == pytest.approx(0.05)
+    assert vec["cost_regret"] == pytest.approx(0.10)
+    assert vec["latency_sla_regret"] == pytest.approx(0.25)
+
+    profiles = composite_regret_profiles(vec)
+    assert set(profiles.keys()) == {"cost_first", "latency_critical", "accuracy_first"}
+    assert all(0.0 <= v <= 1.0 for v in profiles.values())
+
+    zero_vec = compute_regret_vector(0.0, 0.05, 0.10, 50.0, 200.0)
+    assert all(v == 0.0 for v in zero_vec.values())
+    assert all(v == 0.0 for v in composite_regret_profiles(zero_vec).values())
+
+
+def test_cliffs_delta_and_paired_median_ci():
+    from cascade_qos.eval.metrics import cliffs_delta, paired_median_diff_ci
+
+    assert cliffs_delta([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]) == pytest.approx(0.0)
+    assert cliffs_delta([10.0, 11.0], [1.0, 2.0]) == pytest.approx(1.0)
+    assert cliffs_delta([1.0, 2.0], [10.0, 11.0]) == pytest.approx(-1.0)
+    assert cliffs_delta([], [1.0]) == 0.0
+
+    ci = paired_median_diff_ci([0.1, 0.2, 0.3, 0.4], [0.2, 0.3, 0.4, 0.5], n_resamples=200, seed=42)
+    assert ci.median == pytest.approx(-0.1)
+    assert ci.lower <= ci.median <= ci.upper
+    assert ci.n == 4
+
+
+def test_token_latency_summary_and_pricing():
+    from cascade_qos.eval.metrics import PRICING_TABLE_DATED, summarize_token_latency_cost
+
+    assert "2026-12" in PRICING_TABLE_DATED
+    summary = summarize_token_latency_cost(
+        prompt_tokens=[0, 1000, 0, 2000],
+        completion_tokens=[0, 200, 0, 400],
+        tiers=["index", "llm", "laya", "llm"],
+        latencies_ms=[2.0, 450.0, 15.0, 550.0],
+    )
+    assert summary["prompt_tokens_total"] == 3000
+    assert summary["completion_tokens_total"] == 600
+    assert summary["tier2_escalation_pct"] == pytest.approx(50.0)
+    assert summary["latency_p95_ms"] >= summary["latency_p50_ms"]
+    assert summary["latency_p99_ms"] >= summary["latency_p95_ms"]
+    assert summary["cost_usd_per_1k"] > 0.0
+
+
+def test_build_no_query_untouched_table_and_export(tmp_path):
+    from cascade_qos.analysis.stage_figures import export_no_query_untouched_table
+    from cascade_qos.eval.metrics import build_no_query_untouched_table
+
+    regimes = {
+        "stable": pd.DataFrame(
+            {
+                "valid_weights": [True, True, True, True],
+                "fallback_triggered": [False, False, True, False],
+                "regret": [0.01, 0.02, 0.05, 0.00],
+                "latency_ms": [2.0, 12.0, 15.0, 400.0],
+            }
+        ),
+        "drift": pd.DataFrame(
+            {
+                "weights_json": ['{"a": 0.5, "b": 0.5}', "invalid-json"],
+                "fallback_triggered": [False, True],
+                "regret": [0.02, 0.08],
+                "latency_seconds": [0.01, 0.50],
+            }
+        ),
+    }
+    tbl = build_no_query_untouched_table(regimes)
+    assert len(tbl) == 2
+    assert list(tbl["regime"]) == ["stable", "drift"]
+    assert tbl.loc[tbl["regime"] == "stable", "valid_weight_vectors_pct"].iloc[0] == pytest.approx(100.0)
+    assert tbl.loc[tbl["regime"] == "stable", "deterministic_fallback_pct"].iloc[0] == pytest.approx(25.0)
+    assert tbl.loc[tbl["regime"] == "stable", "max_single_query_regret"].iloc[0] == pytest.approx(0.05)
+    assert tbl.loc[tbl["regime"] == "drift", "valid_weight_vectors_pct"].iloc[0] == pytest.approx(50.0)
+    assert tbl.loc[tbl["regime"] == "drift", "p99_latency_ms"].iloc[0] > 400.0
+
+    written = export_no_query_untouched_table(regimes, tmp_path)
+    assert any(p.name == "table4_no_query_untouched.tex" and p.exists() for p in written)
+    assert (tmp_path / "table4_no_query_untouched.csv").exists()

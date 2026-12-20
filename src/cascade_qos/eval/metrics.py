@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -516,3 +517,355 @@ def best_per_pool_oracle_utility(
         if u > best_u:
             best_u = u
     return best_u
+
+
+DEFAULT_LOCKED_NADIR: Tuple[float, float, float] = (0.10, 0.30, 1000.0)
+
+PRICING_TABLE_DATED: Dict[str, Dict[str, Dict[str, float]]] = {
+    "2026-12": {
+        "default": {
+            "input_per_1m_usd": 0.40,
+            "output_per_1m_usd": 0.40,
+            "tier1_per_1k_calls_usd": 0.05,
+        },
+        "gpt-4o-mini": {
+            "input_per_1m_usd": 0.15,
+            "output_per_1m_usd": 0.60,
+            "tier1_per_1k_calls_usd": 0.05,
+        },
+        "gemini-2.5-flash": {
+            "input_per_1m_usd": 0.30,
+            "output_per_1m_usd": 2.50,
+            "tier1_per_1k_calls_usd": 0.05,
+        },
+    }
+}
+
+_REGRET_PROFILE_WEIGHTS: Dict[str, Dict[str, float]] = {
+    "cost_first": {
+        "selection_quality_regret": 0.15,
+        "cost_regret": 0.40,
+        "latency_sla_regret": 0.10,
+        "routing_escalation_regret": 0.20,
+        "cache_poisoning_regret": 0.05,
+        "drift_regret": 0.05,
+        "instability_missingness_regret": 0.025,
+        "mcdm_operator_regret": 0.025,
+    },
+    "latency_critical": {
+        "selection_quality_regret": 0.15,
+        "cost_regret": 0.10,
+        "latency_sla_regret": 0.45,
+        "routing_escalation_regret": 0.15,
+        "cache_poisoning_regret": 0.05,
+        "drift_regret": 0.05,
+        "instability_missingness_regret": 0.025,
+        "mcdm_operator_regret": 0.025,
+    },
+    "accuracy_first": {
+        "selection_quality_regret": 0.40,
+        "cost_regret": 0.04,
+        "latency_sla_regret": 0.03,
+        "routing_escalation_regret": 0.03,
+        "cache_poisoning_regret": 0.15,
+        "drift_regret": 0.15,
+        "instability_missingness_regret": 0.10,
+        "mcdm_operator_regret": 0.10,
+    },
+}
+
+_REGRET_NORM_SCALES: Dict[str, float] = {
+    "selection_quality_regret": 1.0,
+    "cost_regret": DEFAULT_LOCKED_NADIR[1],
+    "latency_sla_regret": 1.0,
+    "routing_escalation_regret": 1.0,
+    "cache_poisoning_regret": 1.0,
+    "drift_regret": 1.0,
+    "instability_missingness_regret": 1.0,
+    "mcdm_operator_regret": 1.0,
+}
+
+
+def compute_regret_vector(
+    quality_regret: float,
+    cost_usd_per_1k: float,
+    oracle_cost_usd_per_1k: float,
+    latency_ms: float,
+    sla_latency_ms: float,
+    *,
+    escalation_regret: float = 0.0,
+    cache_poison_regret: float = 0.0,
+    drift_regret: float = 0.0,
+    instability_regret: float = 0.0,
+    mcdm_operator_regret: float = 0.0,
+) -> Dict[str, float]:
+    """Compute the 8-dimensional non-negative regret vector for a decision or run."""
+    sla = max(float(sla_latency_ms), 1e-9)
+    return {
+        "selection_quality_regret": max(0.0, float(quality_regret)),
+        "cost_regret": max(0.0, float(cost_usd_per_1k) - float(oracle_cost_usd_per_1k)),
+        "latency_sla_regret": max(0.0, (float(latency_ms) - float(sla_latency_ms)) / sla),
+        "routing_escalation_regret": max(0.0, float(escalation_regret)),
+        "cache_poisoning_regret": max(0.0, float(cache_poison_regret)),
+        "drift_regret": max(0.0, float(drift_regret)),
+        "instability_missingness_regret": max(0.0, float(instability_regret)),
+        "mcdm_operator_regret": max(0.0, float(mcdm_operator_regret)),
+    }
+
+
+def composite_regret_profiles(regret_vec: Dict[str, float]) -> Dict[str, float]:
+    """Aggregate an 8D regret vector into 3 normalized [0, 1] stakeholder profiles."""
+    out: Dict[str, float] = {}
+    for profile, weights in _REGRET_PROFILE_WEIGHTS.items():
+        score = 0.0
+        for dim, w in weights.items():
+            raw = max(0.0, float(regret_vec.get(dim, 0.0)))
+            scale = _REGRET_NORM_SCALES.get(dim, 1.0)
+            score += w * min(1.0, raw / scale)
+        out[profile] = float(score)
+    return out
+
+
+def _hv_2d(pts: np.ndarray, nadir_xy: Tuple[float, float]) -> float:
+    """Exact 2D minimization hypervolume dominated by pts with respect to nadir_xy."""
+    if len(pts) == 0:
+        return 0.0
+    order = np.argsort(pts[:, 0], kind="mergesort")
+    sorted_pts = pts[order]
+    nx, ny = float(nadir_xy[0]), float(nadir_xy[1])
+    area = 0.0
+    best_y = ny
+    for i in range(len(sorted_pts)):
+        x_i, y_i = float(sorted_pts[i, 0]), float(sorted_pts[i, 1])
+        if y_i < best_y:
+            area += (nx - x_i) * (best_y - y_i)
+            best_y = y_i
+    return float(area)
+
+
+def pareto_hypervolume(
+    points: np.ndarray,
+    nadir: Tuple[float, float, float] = DEFAULT_LOCKED_NADIR,
+) -> float:
+    """Exact 3D minimization Pareto hypervolume relative to a locked nadir point."""
+    arr = np.asarray(points, dtype=float)
+    if arr.size == 0:
+        return 0.0
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    if arr.shape[1] != 3:
+        raise ValueError(f"Expected (N, 3) points, got shape {arr.shape}")
+
+    n_arr = np.asarray(nadir, dtype=float)
+    mask = np.all(arr < n_arr, axis=1) & np.all(~np.isnan(arr), axis=1)
+    valid = arr[mask]
+    if len(valid) == 0:
+        return 0.0
+
+    # Sort by z ascending and sweep slices along z up to nadir[2]
+    order = np.argsort(valid[:, 2], kind="mergesort")
+    z_sorted = valid[order]
+    hv = 0.0
+    n_pts = len(z_sorted)
+    for i in range(n_pts):
+        z_cur = float(z_sorted[i, 2])
+        z_next = float(z_sorted[i + 1, 2]) if i + 1 < n_pts else float(n_arr[2])
+        dz = z_next - z_cur
+        if dz > 0.0:
+            hv += dz * _hv_2d(z_sorted[: i + 1, :2], (float(n_arr[0]), float(n_arr[1])))
+    return float(hv)
+
+
+def holm_bonferroni(p_values: Sequence[float]) -> List[float]:
+    """Holm-Bonferroni step-down multiplicity-adjusted p-values."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda i: float(p_values[i]))
+    adj_sorted = [0.0] * m
+    running_max = 0.0
+    for k, idx in enumerate(order):
+        raw = float(p_values[idx]) * (m - k)
+        running_max = min(1.0, max(running_max, raw))
+        adj_sorted[k] = running_max
+    out = [0.0] * m
+    for k, idx in enumerate(order):
+        out[idx] = adj_sorted[k]
+    return out
+
+
+def cliffs_delta(x: Sequence[float], y: Sequence[float]) -> float:
+    """Non-parametric Cliff's delta effect size in [-1.0, 1.0]."""
+    xa = np.asarray(x, dtype=float)
+    ya = np.asarray(y, dtype=float)
+    xa = xa[~np.isnan(xa)]
+    ya = ya[~np.isnan(ya)]
+    if len(xa) == 0 or len(ya) == 0:
+        return 0.0
+    diff = xa[:, None] - ya[None, :]
+    n_pos = int(np.sum(diff > 0))
+    n_neg = int(np.sum(diff < 0))
+    return float((n_pos - n_neg) / (len(xa) * len(ya)))
+
+
+@dataclass
+class MedianCI:
+    median: float
+    lower: float
+    upper: float
+    n: int
+
+
+def paired_median_diff_ci(
+    x: Sequence[float],
+    y: Sequence[float],
+    n_resamples: int = 1000,
+    confidence: float = 0.95,
+    seed: int = 42,
+) -> MedianCI:
+    """Paired median difference (x - y) with percentile bootstrap confidence interval."""
+    xa = np.asarray(x, dtype=float)
+    ya = np.asarray(y, dtype=float)
+    mask = ~np.isnan(xa) & ~np.isnan(ya)
+    diff = xa[mask] - ya[mask]
+    n = len(diff)
+    if n == 0:
+        return MedianCI(median=float("nan"), lower=float("nan"), upper=float("nan"), n=0)
+    if n == 1:
+        val = float(diff[0])
+        return MedianCI(median=val, lower=val, upper=val, n=1)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(n_resamples, n))
+    boot_meds = np.median(diff[idx], axis=1)
+    alpha = (1.0 - confidence) / 2.0
+    return MedianCI(
+        median=float(np.median(diff)),
+        lower=float(np.percentile(boot_meds, alpha * 100.0)),
+        upper=float(np.percentile(boot_meds, (1.0 - alpha) * 100.0)),
+        n=n,
+    )
+
+
+def latency_p50_p95_p99(latencies: Sequence[float]) -> Tuple[float, float, float]:
+    """Return (p50, p95, p99) percentiles for latencies, ignoring NaNs."""
+    arr = np.asarray(latencies, dtype=float)
+    arr = arr[~np.isnan(arr)]
+    if len(arr) == 0:
+        return (0.0, 0.0, 0.0)
+    return (
+        float(np.percentile(arr, 50)),
+        float(np.percentile(arr, 95)),
+        float(np.percentile(arr, 99)),
+    )
+
+
+def summarize_token_latency_cost(
+    prompt_tokens: Sequence[int],
+    completion_tokens: Sequence[int],
+    tiers: Sequence[str],
+    latencies_ms: Sequence[float],
+    pricing_version: str = "2026-12",
+    model: str = "default",
+) -> Dict[str, float]:
+    """Summarize exact token counts, Tier-2 escalation %, tail latencies, and dated $/1k cost."""
+    table = PRICING_TABLE_DATED.get(pricing_version, PRICING_TABLE_DATED["2026-12"])
+    rates = table.get(model, table["default"])
+    n = len(tiers)
+    p50, p95, p99 = latency_p50_p95_p99(latencies_ms)
+    prompt_total = int(sum(int(t) for t in prompt_tokens))
+    completion_total = int(sum(int(t) for t in completion_tokens))
+    esc_pct = float(escalation_rate(tiers) * 100.0) if n > 0 else 0.0
+    cost_1k = dollar_cost_per_1k(
+        prompt_tokens,
+        completion_tokens,
+        tiers,
+        input_per_1m_usd=rates["input_per_1m_usd"],
+        output_per_1m_usd=rates["output_per_1m_usd"],
+        tier1_per_1k_calls_usd=rates["tier1_per_1k_calls_usd"],
+    )
+    return {
+        "prompt_tokens_total": float(prompt_total),
+        "completion_tokens_total": float(completion_total),
+        "mean_prompt_tokens": float(prompt_total / n) if n > 0 else 0.0,
+        "mean_completion_tokens": float(completion_total / n) if n > 0 else 0.0,
+        "tier2_escalation_pct": esc_pct,
+        "latency_p50_ms": p50,
+        "latency_p95_ms": p95,
+        "latency_p99_ms": p99,
+        "cost_usd_per_1k": cost_1k,
+    }
+
+
+def _is_valid_weights_json(val: object) -> bool:
+    if not isinstance(val, str):
+        return False
+    try:
+        parsed = json.loads(val)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(parsed, dict) or not parsed:
+        return False
+    try:
+        vals = [float(v) for v in parsed.values()]
+    except (ValueError, TypeError):
+        return False
+    return all(np.isfinite(v) and v >= 0.0 for v in vals) and sum(vals) > 0.0
+
+
+def build_no_query_untouched_table(records_by_regime: Dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Build the 'No Query Left Untouched' compliance table across evaluation regimes."""
+    rows: List[Dict[str, object]] = []
+    for regime, df in records_by_regime.items():
+        n = len(df)
+        if n == 0:
+            rows.append(
+                {
+                    "regime": regime,
+                    "n_queries": 0,
+                    "valid_weight_vectors_pct": 0.0,
+                    "deterministic_fallback_pct": 0.0,
+                    "max_single_query_regret": 0.0,
+                    "p99_latency_ms": 0.0,
+                }
+            )
+            continue
+
+        if "valid_weights" in df.columns:
+            valid_pct = float(df["valid_weights"].astype(bool).mean() * 100.0)
+        elif "valid_weight_vector" in df.columns:
+            valid_pct = float(df["valid_weight_vector"].astype(bool).mean() * 100.0)
+        elif "weights_json" in df.columns:
+            valid_pct = float(df["weights_json"].map(_is_valid_weights_json).mean() * 100.0)
+        else:
+            valid_pct = 100.0
+
+        if "fallback_triggered" in df.columns:
+            fb_pct = float(df["fallback_triggered"].astype(bool).mean() * 100.0)
+        elif "deterministic_fallback" in df.columns:
+            fb_pct = float(df["deterministic_fallback"].astype(bool).mean() * 100.0)
+        else:
+            fb_pct = 0.0
+
+        max_reg = float(pd.to_numeric(df["regret"], errors="coerce").max()) if "regret" in df.columns else 0.0
+        if np.isnan(max_reg):
+            max_reg = 0.0
+
+        if "latency_ms" in df.columns:
+            lat_ms = pd.to_numeric(df["latency_ms"], errors="coerce").dropna().to_numpy(dtype=float)
+        elif "latency_seconds" in df.columns:
+            lat_ms = pd.to_numeric(df["latency_seconds"], errors="coerce").dropna().to_numpy(dtype=float) * 1000.0
+        else:
+            lat_ms = np.array([], dtype=float)
+        _, _, p99_ms = latency_p50_p95_p99(lat_ms)
+
+        rows.append(
+            {
+                "regime": regime,
+                "n_queries": int(n),
+                "valid_weight_vectors_pct": valid_pct,
+                "deterministic_fallback_pct": fb_pct,
+                "max_single_query_regret": max_reg,
+                "p99_latency_ms": p99_ms,
+            }
+        )
+    return pd.DataFrame(rows)
