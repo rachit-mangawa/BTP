@@ -191,7 +191,7 @@ class NonDecoupledLLMCascade:
         self.attribute_cols: Tuple[str, ...] = tuple(attribute_cols)
         self.tool_menu: Tuple[str, ...] = tuple(tool_menu)
         self.confidence_threshold = float(confidence_threshold)
-        self.max_parse_retries = int(max_parse_retries)
+        self.max_parse_retries = max(0, int(max_parse_retries))
         self.degenerate_threshold = degenerate_threshold
         self.small_model_name = str(small_model_name)
         self.large_model_name = str(large_model_name)
@@ -222,7 +222,7 @@ class NonDecoupledLLMCascade:
         backend: LLMBackend,
         task_description: str,
         perception: PoolPerception,
-    ) -> Tuple[ValidationResult, float, int, int]:
+    ) -> Tuple[ValidationResult, float, int, int, float]:
         system_prompt, user_prompt = build_prompt(
             task_description,
             perception,
@@ -237,10 +237,12 @@ class NonDecoupledLLMCascade:
         json_schema = self._build_schema()
         total_in = 0
         total_out = 0
+        total_overhead_s = 0.0
         last_val: Optional[ValidationResult] = None
 
         for _ in range(1 + self.max_parse_retries):
             raw_text, usage = backend.complete(system_prompt, user_prompt, json_schema=json_schema)
+            total_overhead_s += float(getattr(backend, "last_overhead_seconds", 0.0))
             total_in += int(usage.get("prompt_tokens", 0))
             total_out += int(usage.get("completion_tokens", 0))
             try:
@@ -264,10 +266,10 @@ class NonDecoupledLLMCascade:
                 except (TypeError, ValueError):
                     conf_f = 0.0
                 conf = float(np.clip(conf_f, 0.0, 1.0))
-                return val, conf, total_in, total_out
+                return val, conf, total_in, total_out, total_overhead_s
 
         assert last_val is not None
-        return last_val, 0.0, total_in, total_out
+        return last_val, 0.0, total_in, total_out, total_overhead_s
 
     def decide(
         self,
@@ -302,7 +304,7 @@ class NonDecoupledLLMCascade:
         t0 = time.perf_counter()
         perception = summarize_pool(candidate_pool)
 
-        small_val, small_conf, s_in, s_out = self._call_stage(
+        small_val, small_conf, s_in, s_out, s_overhead = self._call_stage(
             self.small_backend, task_description, perception
         )
         if not small_val.fallback_triggered and small_conf >= self.confidence_threshold:
@@ -312,8 +314,9 @@ class NonDecoupledLLMCascade:
             escalated = False
             l_in = 0
             l_out = 0
+            l_overhead = 0.0
         else:
-            large_val, large_conf, l_in, l_out = self._call_stage(
+            large_val, large_conf, l_in, l_out, l_overhead = self._call_stage(
                 self.large_backend, task_description, perception
             )
             final_val = large_val
@@ -323,7 +326,7 @@ class NonDecoupledLLMCascade:
 
         effective_strategy = strategy_override or final_val.strategy
         ranking = score_pool(candidate_pool, final_val.weights, effective_strategy)
-        latency_s = max(0.0, time.perf_counter() - t0)
+        latency_s = max(0.0, (time.perf_counter() - t0) - (s_overhead + l_overhead))
 
         result = NonDecoupledCascadeResult(
             weights=final_val.weights,

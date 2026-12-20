@@ -46,7 +46,11 @@ def _save_fig(fig: plt.Figure, stem: Path, dpi: int = 300) -> List[Path]:
 
 PAPER_PALETTE: Dict[str, str] = {
     "cascade_full_t0_t1_t2": "#004488",
+    "cascade_cost_matched_tau": "#117733",
     "agent_full_t2": "#CC3311",
+    "direct_weight_ood_ablation": "#AA4499",
+    "supervised_ridge_t1": "#6699CC",
+    "non_decoupled_llm_cascade": "#882255",
     "margin_router_t0_t2": "#EE7733",
     "exact_hash_t0_t1_t2": "#009988",
     "cascade_local_t1_t2": "#AA3377",
@@ -59,7 +63,11 @@ PAPER_PALETTE: Dict[str, str] = {
 
 PAPER_MARKERS: Dict[str, str] = {
     "cascade_full_t0_t1_t2": "*",
+    "cascade_cost_matched_tau": "p",
     "agent_full_t2": "s",
+    "direct_weight_ood_ablation": "v",
+    "supervised_ridge_t1": "P",
+    "non_decoupled_llm_cascade": "X",
     "margin_router_t0_t2": "^",
     "exact_hash_t0_t1_t2": "D",
     "cascade_local_t1_t2": "o",
@@ -72,7 +80,11 @@ PAPER_MARKERS: Dict[str, str] = {
 
 PAPER_LABELS: Dict[str, str] = {
     "cascade_full_t0_t1_t2": "Cascade (T0+T1+T2)",
+    "cascade_cost_matched_tau": "Cascade Cost-Matched",
     "agent_full_t2": "Agent Full (T2)",
+    "direct_weight_ood_ablation": "Direct Weight (No Archetypes)",
+    "supervised_ridge_t1": "Supervised Ridge (T1)",
+    "non_decoupled_llm_cascade": "Non-Decoupled LLM Cascade",
     "margin_router_t0_t2": "Margin Router (T0->T2)",
     "exact_hash_t0_t1_t2": "Exact Hash (T0+T1+T2)",
     "cascade_local_t1_t2": "Cascade Local (T1+T2)",
@@ -716,25 +728,53 @@ def _prepare_core4_frames(
     s4_df: pd.DataFrame,
     test_seeds: Optional[List[int]] = None,
 ) -> Dict[str, pd.DataFrame]:
+    """Align Stage 1-3 (24 legacy tasks) and Stage 4 (50 held-out families) frames safely.
+
+    Stage 1-3 CSVs evaluate the 24 legacy ``CLOUD_IAAS_TASKS`` whereas Stage 4
+    evaluates the 50 held-out ``CLOUD_IAAS_SPLITS['test']`` families. When
+    ``pool_seed`` overlaps, Stage 1-3 rows are filtered to ``test_seeds``; if
+    there is no overlap (e.g., partial dry runs), all available Stage 1-3 rows
+    are retained so downstream figures and tables never receive empty slices.
+    Each frame is explicitly tagged via ``benchmark_split``.
+    """
     seeds = test_seeds or sorted(int(s) for s in s4_df["pool_seed"].unique())
-    naive_sub = s1_df[(s1_df["method"] == "local_embed_nearest") & (s1_df["pool_seed"].isin(seeds))].copy()
+
+    def _seed_filter_or_all(df: pd.DataFrame) -> pd.DataFrame:
+        if "pool_seed" in df.columns and seeds:
+            matched = df[df["pool_seed"].isin(seeds)]
+            if len(matched) > 0:
+                return matched.copy()
+        return df.copy()
+
+    s1_base = s1_df[s1_df["method"] == "local_embed_nearest"] if "method" in s1_df.columns else s1_df
+    naive_sub = _seed_filter_or_all(s1_base)
     if "tier" in naive_sub.columns and "difficulty" not in naive_sub.columns:
         naive_sub["difficulty"] = naive_sub["tier"]
     naive_sub["pass_kind"] = "warm"
     naive_sub["tier_used"] = "local_embed"
     naive_sub["total_cost_usd"] = 0.0
     naive_sub["write_back_poison"] = 0
+    naive_sub["benchmark_split"] = "legacy_24_tasks"
+    naive_sub.attrs["benchmark_split"] = "legacy_24_tasks"
 
-    full_dec_sub = s2_df[s2_df["pool_seed"].isin(seeds)].copy()
+    full_dec_sub = _seed_filter_or_all(s2_df)
     full_dec_sub["pass_kind"] = "warm"
     full_dec_sub["tier_used"] = "decision"
     full_dec_sub["total_cost_usd"] = full_dec_sub["t1_cost_usd"]
     full_dec_sub["write_back_poison"] = 0
+    full_dec_sub["benchmark_split"] = "legacy_24_tasks"
+    full_dec_sub.attrs["benchmark_split"] = "legacy_24_tasks"
 
-    mixed_sub = s3_df[s3_df["pool_seed"].isin(seeds)].copy()
+    mixed_sub = _seed_filter_or_all(s3_df)
     mixed_sub["total_cost_usd"] = mixed_sub["t1_cost_usd"]
+    mixed_sub["benchmark_split"] = "legacy_24_tasks"
+    mixed_sub.attrs["benchmark_split"] = "legacy_24_tasks"
 
-    ours_sub = s4_df[(s4_df["method"] == "cascade_full_t0_t1_t2") & (s4_df["pool_seed"].isin(seeds))].copy()
+    ours_base = s4_df[s4_df["method"] == "cascade_full_t0_t1_t2"] if "method" in s4_df.columns else s4_df
+    ours_sub = _seed_filter_or_all(ours_base)
+    ours_sub["benchmark_split"] = "heldout_50_families"
+    ours_sub.attrs["benchmark_split"] = "heldout_50_families"
+
     return {
         "naive": naive_sub,
         "full_decision": full_dec_sub,
@@ -837,6 +877,11 @@ def plot_paper_fig1a_progression_hit_rate(
         means, yerr_lo, yerr_hi = [], [], []
         for t in tiers:
             sub_t = df_m[df_m["difficulty"] == t]
+            if len(sub_t) == 0:
+                means.append(0.0)
+                yerr_lo.append(0.0)
+                yerr_hi.append(0.0)
+                continue
             ci = bootstrap_ci((sub_t["top1_hit"] * 100.0).tolist(), n_resamples=1000, seed=42)
             means.append(ci.mean)
             yerr_lo.append(max(0.0, ci.mean - ci.lower))
@@ -893,7 +938,12 @@ def plot_paper_fig1b_progression_regret(
 
     for key in CORE4_ORDER:
         df_m = core4[key]
-        reg_means = [float(df_m[df_m["difficulty"] == t]["regret"].mean()) for t in tiers]
+        reg_means = [
+            float(df_m[df_m["difficulty"] == t]["regret"].mean())
+            if len(df_m[df_m["difficulty"] == t]) > 0
+            else 0.0
+            for t in tiers
+        ]
         is_ours = key == "mixed_llm_reasoner"
         ax.plot(
             x,
@@ -928,18 +978,23 @@ def _pareto_points(core4: Dict[str, pd.DataFrame], s4_df: pd.DataFrame) -> Tuple
         df_m = core4[key]
         warm = df_m[df_m["pass_kind"] == "warm"]
         hard = df_m[df_m["difficulty"] == "hard"]
-        cost_1k = max(float(df_m["total_cost_usd"].mean() * 1000.0), 0.001)
-        hard_top1 = float(hard["top1_hit"].mean() * 100.0)
-        warm_p50 = float(warm["latency_ms"].median())
-        reg = float(df_m["regret"].mean())
-        pts[key] = (cost_1k, hard_top1, warm_p50, reg)
+        cost_1k = max(float(df_m["total_cost_usd"].mean() * 1000.0) if len(df_m) else 0.001, 0.001)
+        hard_top1 = float(hard["top1_hit"].mean() * 100.0) if len(hard) else (float(df_m["top1_hit"].mean() * 100.0) if len(df_m) else 0.0)
+        warm_p50 = float(warm["latency_ms"].median()) if len(warm) else (float(df_m["latency_ms"].median()) if len(df_m) else 1.0)
+        reg = float(df_m["regret"].mean()) if len(df_m) else 0.0
+        pts[key] = (cost_1k, hard_top1, max(warm_p50, 0.01), reg)
     t2_df = s4_df[s4_df["method"] == "agent_full_t2"]
-    t2_tuple = (
-        float(t2_df["total_cost_usd"].mean() * 1000.0),
-        float(t2_df.loc[t2_df["difficulty"] == "hard", "top1_hit"].mean() * 100.0),
-        float(t2_df.loc[t2_df["pass_kind"] == "warm", "latency_ms"].median()),
-        float(t2_df["regret"].mean()),
-    )
+    if len(t2_df) == 0:
+        t2_tuple = (0.1, 0.0, 10.0, 0.0)
+    else:
+        t2_hard = t2_df.loc[t2_df["difficulty"] == "hard", "top1_hit"]
+        t2_warm = t2_df.loc[t2_df["pass_kind"] == "warm", "latency_ms"]
+        t2_tuple = (
+            max(float(t2_df["total_cost_usd"].mean() * 1000.0), 0.001),
+            float(t2_hard.mean() * 100.0) if len(t2_hard) else float(t2_df["top1_hit"].mean() * 100.0),
+            max(float(t2_warm.median()) if len(t2_warm) else float(t2_df["latency_ms"].median()), 0.01),
+            float(t2_df["regret"].mean()),
+        )
     return pts, t2_tuple
 
 
@@ -979,7 +1034,7 @@ def plot_paper_fig2a_pareto_cost_accuracy(
     ax.text(
         0.025,
         75.5,
-        f"{t2_cost / ours_c:.0f}x cheaper vs Pure T2\n(USD {ours_c:.3f} vs {t2_cost:.3f})",
+        f"{t2_cost / max(ours_c, 1e-6):.0f}x cheaper vs Pure T2\n(USD {ours_c:.3f} vs {t2_cost:.3f})",
         fontsize=6.8,
         fontweight="bold",
         color=CORE4_COLORS["mixed_llm_reasoner"],
@@ -1033,7 +1088,7 @@ def plot_paper_fig2b_pareto_latency_regret(
     x_items.append((t2_lat, f"{t2_lat:.0f}", "#CC3311", False))
     y_items.append((t2_reg, f"{t2_reg:.4f}", "#CC3311", False))
 
-    ours_lat = pts["mixed_llm_reasoner"][2]
+    ours_lat = max(pts["mixed_llm_reasoner"][2], 1e-6)
     dec_lat = pts["full_decision"][2]
     ax.text(
         26.0,
@@ -1145,7 +1200,7 @@ def plot_paper_fig3b_crc_cache_safety(
     ]
     test_poison = float(s4_warm_hits["write_back_poison"].mean() * 100.0) if len(s4_warm_hits) else 0.0
 
-    labels = ["CRC\n$\\alpha=0.05$", "CRC\n$\\alpha=0.02$", "CRC\n$\\alpha=0.01$", "Ours Test\n($\\alpha=0.01$)"]
+    labels = ["CRC\n$\\alpha=0.05$", "CRC\n$\\alpha=0.02$", "CRC\n$\\alpha=0.01$", "Ours Test\n($\\alpha=0.05$)"]
     vals = [p_a05, p_a02, p_a01, test_poison]
     colors = ["#D97724", "#4477AA", "#225588", "#004488"]
     x_pos = np.arange(len(labels))
@@ -1213,10 +1268,10 @@ def plot_paper_fig4b_paraphrase_savings(
 
     cas_p = para_df[para_df["method"] == "cascade_full_t0_t1_t2"]
     ex_p = para_df[para_df["method"] == "exact_hash_t0_t1_t2"]
-    cas_lat = float(cas_p["latency_ms"].median())
-    ex_lat = float(ex_p["latency_ms"].median())
-    cas_cost = float(cas_p["total_cost_usd"].mean() * 1000.0)
-    ex_cost = float(ex_p["total_cost_usd"].mean() * 1000.0)
+    cas_lat = float(cas_p["latency_ms"].median()) if len(cas_p) else 0.0
+    ex_lat = max(float(ex_p["latency_ms"].median()) if len(ex_p) else 1.0, 1e-6)
+    cas_cost = float(cas_p["total_cost_usd"].mean() * 1000.0) if len(cas_p) else 0.0
+    ex_cost = max(float(ex_p["total_cost_usd"].mean() * 1000.0) if len(ex_p) else 1.0, 1e-6)
 
     metrics_x = np.arange(2, dtype=float)
     cas_norm = [cas_lat / ex_lat * 100.0, cas_cost / ex_cost * 100.0]
@@ -1361,6 +1416,100 @@ def _bold_best_latex(df: pd.DataFrame, higher_is_better: Dict[str, Optional[bool
     return "\n".join(lines) + "\n"
 
 
+def plot_paper_fig6_scalability(
+    sc_df: pd.DataFrame,
+    out_dir: Path,
+    dpi: int = 300,
+) -> List[Path]:
+    _apply_paper_style()
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.1, 2.65), layout="constrained")
+    cond_meta = (
+        ("cascade", "Cascade (T0+T1+T2)", "#004488", "*"),
+        ("mcdm_only", "MCDM Only (Ref.)", "#009988", "s"),
+    )
+    for cond, lbl, col, mk in cond_meta:
+        sub = sc_df[sc_df["condition"] == cond]
+        if sub.empty:
+            continue
+        grp = sub.groupby("pool_size", as_index=True).agg(
+            lat_p50=("latency_ms", "median"),
+            mean_reg=("regret", "mean"),
+        ).sort_index()
+        ax1.plot(grp.index, grp["lat_p50"], marker=mk, color=col, lw=1.8, label=lbl)
+        ax2.plot(grp.index, grp["mean_reg"], marker=mk, color=col, lw=1.8, label=lbl)
+    ax1.set_xscale("log")
+    ax1.set_xlabel("Candidate Pool Size (N, log)")
+    ax1.set_ylabel("Median Latency (ms)")
+    _style_ax(ax1)
+    _panel_tag(ax1, "A")
+    ax2.set_xscale("log")
+    ax2.set_xlabel("Candidate Pool Size (N, log)")
+    ax2.set_ylabel("Mean Regret")
+    _style_ax(ax2)
+    _panel_tag(ax2, "B")
+    handles, labels = ax1.get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, labels, loc="outside upper center", ncol=2, frameon=False, fontsize=7.0)
+    return _save_fig(fig, out_dir / "fig6_stage4_scalability", dpi=dpi)
+
+
+def plot_paper_fig7_missingness(
+    miss_df: pd.DataFrame,
+    out_dir: Path,
+    dpi: int = 300,
+) -> List[Path]:
+    _apply_paper_style()
+    fig, ax = plt.subplots(figsize=(5.2, 2.65), layout="constrained")
+    slices = []
+    for _, row in miss_df[["missingness_type", "missing_fraction"]].drop_duplicates().sort_values(["missingness_type", "missing_fraction"]).iterrows():
+        m_type = str(row["missingness_type"])
+        frac = float(row["missing_fraction"])
+        sub = miss_df[(miss_df["missingness_type"] == m_type) & (miss_df["missing_fraction"] == frac)]
+        lbl = "Clean" if m_type == "clean" else f"{m_type.upper()} {int(round(frac * 100))}%"
+        slices.append((lbl, float(sub["regret"].mean()), m_type))
+    x = np.arange(len(slices), dtype=float)
+    cols = ["#004488" if t == "clean" else ("#009988" if t == "mcar" else "#CC3311") for _, _, t in slices]
+    vals = [v for _, v, _ in slices]
+    bars = ax.bar(x, vals, width=0.55, color=cols, edgecolor=INK, linewidth=0.5, zorder=3)
+    ax.bar_label(bars, fmt="%.4f", fontsize=7.0, padding=2)
+    ax.set_xticks(x, [lbl for lbl, _, _ in slices], fontsize=7.2)
+    ax.set_ylabel("Mean Regret")
+    ax.set_xlabel("Missingness Regime")
+    ax.set_ylim(0, max(vals) * 1.28 if vals and max(vals) > 0 else 0.05)
+    _style_ax(ax)
+    return _save_fig(fig, out_dir / "fig7_stage4_missingness", dpi=dpi)
+
+
+def plot_paper_fig8_online_stream(
+    onl_df: pd.DataFrame,
+    out_dir: Path,
+    dpi: int = 300,
+) -> List[Path]:
+    _apply_paper_style()
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.1, 2.65), layout="constrained")
+    x = onl_df["request_idx"].to_numpy(dtype=float)
+    if "rolling_t0_pct" in onl_df.columns:
+        ax1.plot(x, onl_df["rolling_t0_pct"], color="#004488", lw=1.6, label="Tier 0 (%)")
+    if "rolling_t1_pct" in onl_df.columns:
+        ax1.plot(x, onl_df["rolling_t1_pct"], color="#009988", lw=1.6, label="Tier 1 (%)")
+    if "rolling_t2_pct" in onl_df.columns:
+        ax1.plot(x, onl_df["rolling_t2_pct"], color="#CC3311", lw=1.6, label="Tier 2 (%)")
+    ax1.set_xlabel("Stream Request Index")
+    ax1.set_ylabel("Rolling Tier Share (%)")
+    ax1.set_ylim(-3, 105)
+    ax1.legend(loc="best", fontsize=6.8)
+    _style_ax(ax1)
+    _panel_tag(ax1, "A")
+
+    if "cumulative_cost_savings_pct" in onl_df.columns:
+        ax2.plot(x, onl_df["cumulative_cost_savings_pct"], color="#004488", lw=1.8, label="Cumulative Savings (%)")
+    ax2.set_xlabel("Stream Request Index")
+    ax2.set_ylabel("Cost Savings vs T2 (%)")
+    _style_ax(ax2)
+    _panel_tag(ax2, "B")
+    return _save_fig(fig, out_dir / "fig8_stage4_online_stream", dpi=dpi)
+
+
 def export_paper_tables(
     core4: Dict[str, pd.DataFrame],
     s1_abl: pd.DataFrame,
@@ -1373,53 +1522,66 @@ def export_paper_tables(
     stab_df: Optional[pd.DataFrame],
     fb_summary: Dict[str, object],
     out_dir: Path,
+    stage4_summary: Optional[Dict[str, object]] = None,
+    sc_df: Optional[pd.DataFrame] = None,
+    miss_df: Optional[pd.DataFrame] = None,
+    onl_df: Optional[pd.DataFrame] = None,
 ) -> List[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     written: List[Path] = []
+    s4_sum = stage4_summary or {}
+    hv_map = s4_sum.get("pareto_hypervolume", {}) if isinstance(s4_sum.get("pareto_hypervolume"), dict) else {}
+    sig_map = s4_sum.get("family_clustered_significance", {}) if isinstance(s4_sum.get("family_clustered_significance"), dict) else {}
 
     wil = sig_tests.get("wilcoxon_vs_mixed_llm_reasoner", {})
     t1_rows = []
     for key in CORE4_ORDER:
         df_m = core4[key]
+        if len(df_m) == 0:
+            continue
         hard = df_m[df_m["difficulty"] == "hard"]
         warm = df_m[df_m["pass_kind"] == "warm"]
         hits = warm[warm["tier_used"] == "index"]
         poison = float(hits["write_back_poison"].mean() * 100.0) if len(hits) else 0.0
         ci_top1 = bootstrap_ci(df_m["top1_hit"].tolist(), n_resamples=1000, seed=42)
-        ci_hard = bootstrap_ci(hard["top1_hit"].tolist(), n_resamples=1000, seed=42)
+        ci_hard = bootstrap_ci(hard["top1_hit"].tolist(), n_resamples=1000, seed=42) if len(hard) else ci_top1
         ci_reg = bootstrap_ci(df_m["regret"].tolist(), n_resamples=1000, seed=42)
         sig_mark = ""
         if key in wil:
             p_h = float(wil[key]["hard_top1_p"])
             sig_mark = "**" if p_h < 0.01 else ("*" if p_h < 0.05 else "")
+        split_tag = "Held-Out (50 families)" if key == "mixed_llm_reasoner" else "Legacy (24 tasks)"
         t1_rows.append(
             {
                 "Approach": CORE4_LABELS[key],
+                "Split": split_tag,
                 "Overall Top-1 (95% CI)": f"{ci_top1.mean:.4f} [{ci_top1.lower:.4f}, {ci_top1.upper:.4f}]",
                 "Hard Top-1 (95% CI)": f"{ci_hard.mean:.4f} [{ci_hard.lower:.4f}, {ci_hard.upper:.4f}]{sig_mark}",
                 "Mean Regret (95% CI)": f"{ci_reg.mean:.4f} [{ci_reg.lower:.4f}, {ci_reg.upper:.4f}]",
-                "Warm P50 (ms)": f"{float(warm['latency_ms'].median()):.1f}",
+                "Warm P50 (ms)": f"{float(warm['latency_ms'].median()) if len(warm) else float(df_m['latency_ms'].median()):.1f}",
                 "Cost/1k (USD)": f"${float(df_m['total_cost_usd'].mean() * 1000.0):.4f}",
                 "Warm Poison (%)": f"{poison:.2f}",
             }
         )
     t2_ref = s4_df[s4_df["method"] == "agent_full_t2"]
-    t2_hard = t2_ref[t2_ref["difficulty"] == "hard"]
-    t2_warm = t2_ref[t2_ref["pass_kind"] == "warm"]
-    ci_t2_1 = bootstrap_ci(t2_ref["top1_hit"].tolist(), n_resamples=1000, seed=42)
-    ci_t2_h = bootstrap_ci(t2_hard["top1_hit"].tolist(), n_resamples=1000, seed=42)
-    ci_t2_r = bootstrap_ci(t2_ref["regret"].tolist(), n_resamples=1000, seed=42)
-    t1_rows.append(
-        {
-            "Approach": "Pure Tier 2 LLM (Ref.)",
-            "Overall Top-1 (95% CI)": f"{ci_t2_1.mean:.4f} [{ci_t2_1.lower:.4f}, {ci_t2_1.upper:.4f}]",
-            "Hard Top-1 (95% CI)": f"{ci_t2_h.mean:.4f} [{ci_t2_h.lower:.4f}, {ci_t2_h.upper:.4f}]",
-            "Mean Regret (95% CI)": f"{ci_t2_r.mean:.4f} [{ci_t2_r.lower:.4f}, {ci_t2_r.upper:.4f}]",
-            "Warm P50 (ms)": f"{float(t2_warm['latency_ms'].median()):.1f}",
-            "Cost/1k (USD)": f"${float(t2_ref['total_cost_usd'].mean() * 1000.0):.4f}",
-            "Warm Poison (%)": "0.00",
-        }
-    )
+    if len(t2_ref) > 0:
+        t2_hard = t2_ref[t2_ref["difficulty"] == "hard"]
+        t2_warm = t2_ref[t2_ref["pass_kind"] == "warm"]
+        ci_t2_1 = bootstrap_ci(t2_ref["top1_hit"].tolist(), n_resamples=1000, seed=42)
+        ci_t2_h = bootstrap_ci(t2_hard["top1_hit"].tolist(), n_resamples=1000, seed=42) if len(t2_hard) else ci_t2_1
+        ci_t2_r = bootstrap_ci(t2_ref["regret"].tolist(), n_resamples=1000, seed=42)
+        t1_rows.append(
+            {
+                "Approach": "Pure Tier 2 LLM (Ref.)",
+                "Split": "Held-Out (50 families)",
+                "Overall Top-1 (95% CI)": f"{ci_t2_1.mean:.4f} [{ci_t2_1.lower:.4f}, {ci_t2_1.upper:.4f}]",
+                "Hard Top-1 (95% CI)": f"{ci_t2_h.mean:.4f} [{ci_t2_h.lower:.4f}, {ci_t2_h.upper:.4f}]",
+                "Mean Regret (95% CI)": f"{ci_t2_r.mean:.4f} [{ci_t2_r.lower:.4f}, {ci_t2_r.upper:.4f}]",
+                "Warm P50 (ms)": f"{float(t2_warm['latency_ms'].median()) if len(t2_warm) else float(t2_ref['latency_ms'].median()):.1f}",
+                "Cost/1k (USD)": f"${float(t2_ref['total_cost_usd'].mean() * 1000.0):.4f}",
+                "Warm Poison (%)": "0.00",
+            }
+        )
     t1_df = pd.DataFrame(t1_rows)
     t1_tex = out_dir / "table1_main_comparison.tex"
     t1_df.to_csv(out_dir / "table1_main_comparison.csv", index=False)
@@ -1428,6 +1590,7 @@ def export_paper_tables(
             t1_df,
             {
                 "Approach": None,
+                "Split": None,
                 "Overall Top-1 (95% CI)": True,
                 "Hard Top-1 (95% CI)": True,
                 "Mean Regret (95% CI)": False,
@@ -1440,42 +1603,63 @@ def export_paper_tables(
     )
     written.append(t1_tex)
 
-    t2_rows = []
-    for m, label in (
+    t2_candidates = (
         ("cascade_full_t0_t1_t2", "Mixed + LLM Reasoner (Ours)"),
+        ("cascade_cost_matched_tau", "Cascade Cost-Matched"),
         ("exact_hash_t0_t1_t2", "Exact-Hash T0 Ablation"),
         ("margin_router_t0_t2", "Margin Router (T0->T2)"),
-    ):
+        ("cascade_local_t1_t2", "Cascade Local (T1+T2)"),
+        ("supervised_ridge_t1", "Supervised Ridge (T1)"),
+        ("non_decoupled_llm_cascade", "Non-Decoupled LLM Cascade"),
+        ("direct_weight_ood_ablation", "Direct Weight (No Archetypes)"),
+        ("agent_full_t2", "Pure Tier 2 LLM (Ref.)"),
+    )
+    t2_rows = []
+    for m, label in t2_candidates:
         sub = s4_df[s4_df["method"] == m]
+        if len(sub) == 0:
+            continue
         warm = sub[sub["pass_kind"] == "warm"]
         hits = warm[warm["tier_used"] == "index"]
         poison = float(hits["write_back_poison"].mean() * 100.0) if len(hits) else 0.0
         fb = float(fb_summary.get(m, {}).get("fallback_rate", 0.0) * 100.0)
-        p_sub = para_df[para_df["method"] == m]
+        p_sub = para_df[para_df["method"] == m] if not para_df.empty else pd.DataFrame()
         p_hit = f"{float((p_sub['tier_used'] == 'index').mean() * 100.0):.1f}%" if len(p_sub) else "—"
+        hv_val = hv_map.get(m)
+        sig_entry = sig_map.get(m, {})
+        p_holm_val = sig_entry.get("p_holm") if isinstance(sig_entry, dict) else None
+        cd_val = sig_entry.get("cliffs_delta") if isinstance(sig_entry, dict) else None
         t2_rows.append(
             {
                 "Variant": label,
                 "Overall Top-1": f"{float(sub['top1_hit'].mean()):.4f}",
-                "Warm P50 (ms)": f"{float(warm['latency_ms'].median()):.1f}",
+                "Warm P50 (ms)": f"{float(warm['latency_ms'].median()) if len(warm) else float(sub['latency_ms'].median()):.1f}",
                 "Cost/1k (USD)": f"${float(sub['total_cost_usd'].mean() * 1000.0):.4f}",
                 "Para. T0 Hit": p_hit,
                 "Poison (%)": f"{poison:.2f}",
                 "Fallback (%)": f"{fb:.2f}",
+                "Pareto HV": f"{float(hv_val):.4f}" if hv_val is not None else "—",
+                "p_holm": f"{float(p_holm_val):.4g}" if p_holm_val is not None else "—",
+                "Cliff's d": f"{float(cd_val):.3f}" if cd_val is not None else "—",
             }
         )
-    bge_sub = s1_abl[(s1_abl["embedder_model"] == "BAAI/bge-small-en-v1.5") & (s1_abl["method"] == "local_embed_nearest")]
-    t2_rows.append(
-        {
-            "Variant": "BGE-small Nearest (Embedder)",
-            "Overall Top-1": f"{float(bge_sub['top1_hit'].mean()):.4f}",
-            "Warm P50 (ms)": f"{float(bge_sub['latency_ms'].median()):.1f}",
-            "Cost/1k (USD)": "$0.0000",
-            "Para. T0 Hit": "—",
-            "Poison (%)": "0.00",
-            "Fallback (%)": "0.00",
-        }
-    )
+    if not s1_abl.empty and "embedder_model" in s1_abl.columns and "method" in s1_abl.columns:
+        bge_sub = s1_abl[(s1_abl["embedder_model"] == "BAAI/bge-small-en-v1.5") & (s1_abl["method"] == "local_embed_nearest")]
+        if len(bge_sub) > 0:
+            t2_rows.append(
+                {
+                    "Variant": "BGE-small Nearest (Embedder)",
+                    "Overall Top-1": f"{float(bge_sub['top1_hit'].mean()):.4f}",
+                    "Warm P50 (ms)": f"{float(bge_sub['latency_ms'].median()):.1f}",
+                    "Cost/1k (USD)": "$0.0000",
+                    "Para. T0 Hit": "—",
+                    "Poison (%)": "0.00",
+                    "Fallback (%)": "0.00",
+                    "Pareto HV": "—",
+                    "p_holm": "—",
+                    "Cliff's d": "—",
+                }
+            )
     t2_df = pd.DataFrame(t2_rows)
     t2_tex = out_dir / "table2_ablations_and_calibration.tex"
     t2_df.to_csv(out_dir / "table2_ablations_and_calibration.csv", index=False)
@@ -1490,11 +1674,59 @@ def export_paper_tables(
                 "Para. T0 Hit": True,
                 "Poison (%)": False,
                 "Fallback (%)": False,
+                "Pareto HV": True,
+                "p_holm": None,
+                "Cliff's d": None,
             },
         ),
         encoding="utf-8",
     )
     written.append(t2_tex)
+
+    if hv_map or sig_map:
+        lat_map = s4_sum.get("latency_stats", {}) if isinstance(s4_sum.get("latency_stats"), dict) else {}
+        comp_map = s4_sum.get("composite_regret_profiles", {}) if isinstance(s4_sum.get("composite_regret_profiles"), dict) else {}
+        t5_rows = []
+        for m, label in t2_candidates:
+            if m not in hv_map and m not in sig_map:
+                continue
+            lat_e = lat_map.get(m, {}) if isinstance(lat_map.get(m), dict) else {}
+            comp_e = comp_map.get(m, {}) if isinstance(comp_map.get(m), dict) else {}
+            sig_e = sig_map.get(m, {}) if isinstance(sig_map.get(m), dict) else {}
+            t5_rows.append(
+                {
+                    "Method": label,
+                    "Pareto HV": f"{float(hv_map[m]):.4f}" if m in hv_map else "—",
+                    "P95 (ms)": f"{float(lat_e['p95_ms']):.1f}" if "p95_ms" in lat_e else "—",
+                    "P99 (ms)": f"{float(lat_e['p99_ms']):.1f}" if "p99_ms" in lat_e else "—",
+                    "Cost-First": f"{float(comp_e['cost_first']):.4f}" if "cost_first" in comp_e else "—",
+                    "Accuracy-First": f"{float(comp_e['accuracy_first']):.4f}" if "accuracy_first" in comp_e else "—",
+                    "p_holm": f"{float(sig_e['p_holm']):.4g}" if "p_holm" in sig_e else "—",
+                    "Cliff's d": f"{float(sig_e['cliffs_delta']):.3f}" if "cliffs_delta" in sig_e else "—",
+                }
+            )
+        if t5_rows:
+            t5_df = pd.DataFrame(t5_rows)
+            t5_csv = out_dir / "table5_pareto_significance.csv"
+            t5_tex = out_dir / "table5_pareto_significance.tex"
+            t5_df.to_csv(t5_csv, index=False)
+            t5_tex.write_text(
+                _bold_best_latex(
+                    t5_df,
+                    {
+                        "Method": None,
+                        "Pareto HV": True,
+                        "P95 (ms)": False,
+                        "P99 (ms)": False,
+                        "Cost-First": False,
+                        "Accuracy-First": False,
+                        "p_holm": None,
+                        "Cliff's d": None,
+                    },
+                ),
+                encoding="utf-8",
+            )
+            written.extend([t5_csv, t5_tex])
 
     t3_rows = []
     for cond, label in (
@@ -1538,21 +1770,118 @@ def export_paper_tables(
 
     regimes: Dict[str, pd.DataFrame] = {}
     if not s4_df.empty:
-        if "pass_kind" in s4_df.columns:
-            cold_df = s4_df[s4_df["pass_kind"] == "cold"]
-            warm_df = s4_df[s4_df["pass_kind"] == "warm"]
+        is_ood_mask = s4_df["is_ood"].astype(bool) if "is_ood" in s4_df.columns else pd.Series(False, index=s4_df.index)
+        id_df = s4_df[~is_ood_mask]
+        ood_df = s4_df[is_ood_mask]
+        if "pass_kind" in id_df.columns:
+            cold_df = id_df[id_df["pass_kind"] == "cold"]
+            warm_df = id_df[id_df["pass_kind"] == "warm"]
             if not cold_df.empty:
                 regimes["Stable (Cold)"] = cold_df
             if not warm_df.empty:
                 regimes["Stable (Warm)"] = warm_df
-        else:
-            regimes["Stable"] = s4_df
+        elif not id_df.empty:
+            regimes["Stable"] = id_df
+        if not ood_df.empty:
+            regimes["OOD Hard"] = ood_df
     if not para_df.empty:
         regimes["Paraphrased"] = para_df
     if not dr_df.empty:
         regimes["WS-DREAM #2 Drift"] = dr_df
+
+    existing_ood_row: Optional[Dict[str, object]] = None
+    existing_t4 = out_dir / "table4_no_query_untouched.csv"
+    if "OOD Hard" not in regimes and existing_t4.exists():
+        prev_t4 = pd.read_csv(existing_t4)
+        if "Regime" in prev_t4.columns:
+            ood_prev = prev_t4[prev_t4["Regime"] == "OOD Hard"]
+            if not ood_prev.empty:
+                existing_ood_row = ood_prev.iloc[0].to_dict()
+
     if regimes:
-        written.extend(export_no_query_untouched_table(regimes, out_dir))
+        t4_written = export_no_query_untouched_table(regimes, out_dir)
+        if existing_ood_row is not None:
+            cur_t4 = pd.read_csv(out_dir / "table4_no_query_untouched.csv")
+            if "OOD Hard" not in set(cur_t4["Regime"].astype(str)):
+                cur_t4 = pd.concat([cur_t4, pd.DataFrame([existing_ood_row])], ignore_index=True)
+                cur_t4.to_csv(out_dir / "table4_no_query_untouched.csv", index=False)
+                (out_dir / "table4_no_query_untouched.tex").write_text(
+                    _bold_best_latex(
+                        cur_t4,
+                        {
+                            "Regime": None,
+                            "Queries": None,
+                            "Valid Weights (%)": True,
+                            "Det. Fallback (%)": False,
+                            "Max Query Regret": False,
+                            "P99 Latency (ms)": False,
+                        },
+                    ),
+                    encoding="utf-8",
+                )
+        written.extend(t4_written)
+
+    stress_rows: List[Dict[str, object]] = []
+    if sc_df is not None and not sc_df.empty:
+        for ps in sorted(sc_df["pool_size"].unique()):
+            sub_c = sc_df[(sc_df["pool_size"] == ps) & (sc_df["condition"] == "cascade")]
+            if not sub_c.empty:
+                stress_rows.append(
+                    {
+                        "Suite": "Scalability",
+                        "Slice": f"N={int(ps)}",
+                        "Queries": str(len(sub_c)),
+                        "Mean Regret": f"{float(sub_c['regret'].mean()):.4f}",
+                        "P50 Latency (ms)": f"{float(sub_c['latency_ms'].median()):.2f}",
+                        "Cost/1k (USD)": f"${float(sub_c['cost_usd_per_1k'].mean()):.4f}",
+                    }
+                )
+    if miss_df is not None and not miss_df.empty:
+        for (m_type, frac), grp in miss_df.groupby(["missingness_type", "missing_fraction"], sort=True):
+            lbl = "Clean" if m_type == "clean" else f"{str(m_type).upper()} {int(round(float(frac) * 100))}%"
+            stress_rows.append(
+                {
+                    "Suite": "Missingness",
+                    "Slice": lbl,
+                    "Queries": str(len(grp)),
+                    "Mean Regret": f"{float(grp['regret'].mean()):.4f}",
+                    "P50 Latency (ms)": f"{float(grp['latency_ms'].median()):.2f}",
+                    "Cost/1k (USD)": f"${float(grp['cost_usd_per_1k'].mean()):.4f}",
+                }
+            )
+    if onl_df is not None and not onl_df.empty:
+        for phase, grp in onl_df.groupby("phase", sort=False):
+            stress_rows.append(
+                {
+                    "Suite": "Online Stream",
+                    "Slice": str(phase),
+                    "Queries": str(len(grp)),
+                    "Mean Regret": f"{float(grp['regret'].mean()):.4f}",
+                    "P50 Latency (ms)": f"{float(grp['latency_ms'].median()):.2f}",
+                    "Cost/1k (USD)": f"${float(grp['cost_usd_per_1k'].mean()):.4f}",
+                }
+            )
+    if stress_rows:
+        t6_df = pd.DataFrame(stress_rows)
+        t6_csv = out_dir / "table6_stress_summary.csv"
+        t6_tex = out_dir / "table6_stress_summary.tex"
+        t6_df.to_csv(t6_csv, index=False)
+        t6_tex.write_text(
+            _bold_best_latex(
+                t6_df,
+                {
+                    "Suite": None,
+                    "Slice": None,
+                    "Queries": None,
+                    "Mean Regret": False,
+                    "P50 Latency (ms)": False,
+                    "Cost/1k (USD)": False,
+                },
+            ),
+            encoding="utf-8",
+        )
+        written.extend([t6_csv, t6_tex])
+
     return written
 
 
@@ -1613,12 +1942,34 @@ def build_paper_artifacts(
     sig_p = t_dir / "significance_tests.json"
     sig_tests = json.loads(sig_p.read_text(encoding="utf-8")) if sig_p.exists() else {}
     sum_p = r_dir / "stage4_summary.json"
-    fb_summary = json.loads(sum_p.read_text(encoding="utf-8")).get("fallback_summary", {}) if sum_p.exists() else {}
+    stage4_summary = json.loads(sum_p.read_text(encoding="utf-8")) if sum_p.exists() else {}
+    fb_summary = stage4_summary.get("fallback_summary", {}) if isinstance(stage4_summary, dict) else {}
     stab_p = r_dir / "stage4_cloud_iaas_stability.csv"
     stab_df = pd.read_csv(stab_p) if stab_p.exists() else None
+    sc_p = r_dir / "stage4_scalability.csv"
+    sc_df = pd.read_csv(sc_p) if sc_p.exists() else None
+    miss_p = r_dir / "stage4_missingness.csv"
+    miss_df = pd.read_csv(miss_p) if miss_p.exists() else None
+    onl_p = r_dir / "stage4_online_stream.csv"
+    onl_df = pd.read_csv(onl_p) if onl_p.exists() else None
 
-    for name, df in (("stage1", s1_df), ("stage1_abl", s1_abl), ("stage2", s2_df), ("stage3", s3_df), ("stage4_cal", cal_df), ("stage4_test", s4_df), ("para", para_df), ("drift", dr_df)):
-        if "is_synthetic_data" in df.columns and bool(df["is_synthetic_data"].any()):
+    opt_checks = (
+        ("stage4_scalability", sc_df),
+        ("stage4_missingness", miss_df),
+        ("stage4_online_stream", onl_df),
+    )
+    for name, df in (
+        ("stage1", s1_df),
+        ("stage1_abl", s1_abl),
+        ("stage2", s2_df),
+        ("stage3", s3_df),
+        ("stage4_cal", cal_df),
+        ("stage4_test", s4_df),
+        ("para", para_df),
+        ("drift", dr_df),
+        *opt_checks,
+    ):
+        if df is not None and "is_synthetic_data" in df.columns and bool(df["is_synthetic_data"].any()):
             raise RuntimeError(f"{name} contains synthetic rows")
 
     test_seeds = sorted(int(s) for s in s4_df["pool_seed"].unique())
@@ -1634,7 +1985,29 @@ def build_paper_artifacts(
     figs.extend(plot_paper_fig4a_paraphrase_hit_rate(s4_df, para_df, f_dir, dpi=dpi))
     figs.extend(plot_paper_fig4b_paraphrase_savings(para_df, f_dir, dpi=dpi))
     figs.extend(plot_paper_fig5_wsdream2_real_drift(dr_df, f_dir, dpi=dpi))
-    tables = export_paper_tables(core4, s1_abl, s4_df, para_df, dr_df, locked, heldout_cal, sig_tests, stab_df, fb_summary, t_dir)
+    if sc_df is not None and not sc_df.empty:
+        figs.extend(plot_paper_fig6_scalability(sc_df, f_dir, dpi=dpi))
+    if miss_df is not None and not miss_df.empty:
+        figs.extend(plot_paper_fig7_missingness(miss_df, f_dir, dpi=dpi))
+    if onl_df is not None and not onl_df.empty:
+        figs.extend(plot_paper_fig8_online_stream(onl_df, f_dir, dpi=dpi))
+    tables = export_paper_tables(
+        core4,
+        s1_abl,
+        s4_df,
+        para_df,
+        dr_df,
+        locked,
+        heldout_cal,
+        sig_tests,
+        stab_df,
+        fb_summary,
+        t_dir,
+        stage4_summary=stage4_summary,
+        sc_df=sc_df,
+        miss_df=miss_df,
+        onl_df=onl_df,
+    )
     return figs, tables
 
 

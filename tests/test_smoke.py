@@ -61,6 +61,7 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
     assert not bool(grid_df["allow_tier2_write_back"].any())
     locked_data = json.loads(locked_json.read_text(encoding="utf-8"))
     assert locked_data["allow_tier2_write_back"] is False
+    assert "tau_t1_cost_matched" in locked_data
 
     r_test = _run_exp(
         "run_stage4_cascade_test.py",
@@ -73,16 +74,60 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
         str(runs_dir),
         "--locked-params",
         str(locked_json),
+        "--tier2-models",
+        "m1,m2",
+        "--embedder-models",
+        "e1,e2",
     )
     assert r_test.returncode == 0, r_test.stderr
     test_csv = runs_dir / "stage4_cloud_iaas_test.csv"
     para_csv = runs_dir / "stage4_cloud_iaas_paraphrase_ablation.csv"
+    sweep_csv = runs_dir / "stage4_model_sweep.csv"
+    summary_json = runs_dir / "stage4_summary.json"
+    cal_json = runs_dir / "stage4_heldout_calibration.json"
+    t4_csv = runs_dir / "table4_no_query_untouched.csv"
     assert test_csv.exists()
     assert para_csv.exists()
+    assert sweep_csv.exists()
+    assert summary_json.exists()
+    assert cal_json.exists()
+    assert t4_csv.exists()
+
     test_df = pd.read_csv(test_csv)
     assert not bool(test_df["is_synthetic_data"].any())
     assert "laya" not in set(test_df["tier_used"].astype(str))
     assert test_df["pool_seed"].nunique() == 4
+    for col in ("prompt_tokens", "completion_tokens", "strategy", "mcdm_operator_regret", "oracle_utility"):
+        assert col in test_df.columns
+    assert set(test_df["strategy"].unique()).intersection({"topsis", "skyline_then_topsis"})
+    assert float(test_df["mcdm_operator_regret"].max()) > 0.0
+
+    sweep_df = pd.read_csv(sweep_csv)
+    assert set(sweep_df["tier2_model"].unique()) == {"m1", "m2"}
+    assert set(sweep_df["embedder_model"].unique()) == {"e1", "e2"}
+
+    summary_data = json.loads(summary_json.read_text(encoding="utf-8"))
+    for key in (
+        "pareto_hypervolume",
+        "regret_vectors",
+        "composite_regret_profiles",
+        "latency_stats",
+        "token_summary",
+        "sla_constrained_min_regret",
+    ):
+        assert key in summary_data
+    for m_stats in summary_data["latency_stats"].values():
+        assert {"p50_ms", "p95_ms", "p99_ms"}.issubset(m_stats.keys())
+
+    cal_data = json.loads(cal_json.read_text(encoding="utf-8"))
+    assert len(cal_data.get("pre_bins", [])) >= 1
+    assert len(cal_data.get("post_bins", [])) >= 1
+
+    t4_df = pd.read_csv(t4_csv)
+    t4_map = dict(zip(t4_df["Regime"], t4_df["Queries"].astype(int)))
+    assert set(t4_map.keys()) == {"Stable (Cold)", "Stable (Warm)", "OOD Hard"}
+    assert t4_map["OOD Hard"] == int(test_df["is_ood"].sum())
+    assert t4_map["Stable (Cold)"] + t4_map["Stable (Warm)"] == int((~test_df["is_ood"]).sum())
 
     r_drift = _run_exp(
         "run_stage4_wsdream2_drift.py",

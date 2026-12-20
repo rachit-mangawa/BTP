@@ -719,3 +719,31 @@ def test_non_decoupled_llm_cascade_validation_and_escalation():
     assert set(res_fb.weights.keys()) == set(attrs)
     assert sum(res_fb.weights.values()) == pytest.approx(1.0, abs=1e-6)
 
+    # 4. Rate-limiter pacing overhead (last_overhead_seconds) is subtracted from latency_seconds
+    class _OverheadMockBackend:
+        def __init__(self, response: str, overhead_s: float) -> None:
+            self.response = response
+            self.last_overhead_seconds = 0.0
+            self._overhead_s = overhead_s
+
+        def complete(self, system_prompt, user_prompt, json_schema=None):
+            import time as _time
+            _time.sleep(self._overhead_s)
+            self.last_overhead_seconds = self._overhead_s
+            return self.response, {"prompt_tokens": 50, "completion_tokens": 20}
+
+    small_ov = _OverheadMockBackend(
+        json.dumps({"weights": w, "strategy": "weighted_sum", "justification": "ov", "confidence": 0.90}),
+        overhead_s=0.05,
+    )
+    casc_ov = NonDecoupledLLMCascade(
+        small_backend=small_ov,
+        large_backend=large_unused,
+        attribute_cols=attrs,
+        confidence_threshold=0.70,
+        use_cache=False,
+    )
+    res_ov = casc_ov.decide("overhead test", pool, strategy_override=None)
+    assert res_ov.latency_seconds < 0.04
+
+

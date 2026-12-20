@@ -26,7 +26,7 @@ from cascade_qos.eval.metrics import (
     weight_mae,
 )
 from cascade_qos.mcdm.dispatch import score_pool
-from cascade_qos.tiers.cascade import CascadeController
+from cascade_qos.tiers.cascade import CascadeController, compute_pool_perception, select_mcdm_strategy
 from cascade_qos.tiers.rate_limit import RateLimiter
 from cascade_qos.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
 from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
@@ -166,7 +166,9 @@ def main() -> int:
         )
 
         t1_unit_cost = cfg.pricing.tier1_per_1k_calls_usd / 1000.0
-        score_pool(cal_pools[0], {c: 1.0 / len(attrs) for c in attrs}, "weighted_sum")
+        for strat in ("weighted_sum", "topsis", "skyline_then_topsis"):
+            score_pool(cal_pools[0], {c: 1.0 / len(attrs) for c in attrs}, strat)
+        pool_perceptions = [compute_pool_perception(p) for p in cal_pools]
 
         # Pre-fetch/cache all unique queries for Train (T1 + T2) and Calibration (T1 only)
         train_queries = _task_queries(train_tasks)
@@ -188,7 +190,7 @@ def main() -> int:
                     "DirectWeightReasoner",
                     s_hash,
                     cfg.llm.temperature,
-                    strategy_override="weighted_sum",
+                    strategy_override=None,
                 )
         for _, q_text, _ in cal_queries:
             if q_text not in t1_preds:
@@ -200,7 +202,7 @@ def main() -> int:
             p2 = t2_preds[q_text]
             mae2 = float(np.mean(list(weight_mae(p2.weights, task.weights, attrs).values())))
             for pool_idx, pool in enumerate(cal_pools):
-                s2 = score_pool(pool, p2.weights, "weighted_sum")
+                s2 = score_pool(pool, p2.weights, select_mcdm_strategy(p2.strategy, pool_perceptions[pool_idx]))
                 t2_eval[(q_text, pool_idx)] = (regret(pool.df, s2, task.weights, attrs), mae2)
 
         # Family-level raw-score 1D CRC on CLOUD_IAAS_SPLITS["cal"] (n=50 unique families)
@@ -215,8 +217,8 @@ def main() -> int:
             for q_text in task_qs:
                 p1 = t1_preds[q_text]
                 fam_confs.append(float(p1.confidence))
-                for pool in cal_pools:
-                    s1 = score_pool(pool, p1.weights, "weighted_sum")
+                for pool_idx, pool in enumerate(cal_pools):
+                    s1 = score_pool(pool, p1.weights, select_mcdm_strategy(p1.strategy, pool_perceptions[pool_idx]))
                     reg1 = regret(pool.df, s1, task.weights, attrs)
                     err = 1.0 if reg1 > 0.01 else 0.0
                     fam_pool_errs.append(err)
@@ -245,173 +247,176 @@ def main() -> int:
 
         grid_rows: List[Dict[str, Any]] = []
         idx_db_path = tmp_dir / "grid_idx.db"
+
+        def _eval_train_cv_point(policy: str, tau_t0: float, tau_esc: float, tau_write: float) -> Dict[str, Any]:
+            t2_esc_errs = [
+                1.0 if t2_eval[(q_text, p_i)][0] > 0.01 else 0.0
+                for p_i in range(len(cal_pools))
+                for _, q_text, _ in train_queries
+                if t1_preds[q_text].confidence < tau_esc
+            ]
+            t2_crc_risk = ((sum(t2_esc_errs) + 1.0) / (len(t2_esc_errs) + 1.0)) if t2_esc_errs else 1.0
+            allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
+
+            fold_cold_esc: List[float] = []
+            fold_warm_t0_hit: List[float] = []
+            fold_poison: List[float] = []
+            fold_hard_reg: List[float] = []
+            fold_hard_mae: List[float] = []
+            fold_overall_reg: List[float] = []
+            fold_overall_mae: List[float] = []
+            fold_cost_1k: List[float] = []
+            fold_cold_cost_1k: List[float] = []
+            fold_warm_lat_p50: List[float] = []
+
+            for fold_tasks in train_folds:
+                fold_queries = _task_queries(fold_tasks)
+                if idx_db_path.exists():
+                    idx_db_path.unlink()
+                ctrl = CascadeController(
+                    agent_controller=t2_ctrl,
+                    semantic_index=SemanticIndex(idx_db_path, embedder),
+                    system1_model=t1_model,
+                    similarity_threshold=tau_t0,
+                    confidence_threshold=tau_esc,
+                    write_back_tier1=True,
+                    write_back_confidence_threshold=(0.0 if policy == "ungated" else tau_write),
+                    allow_tier2_write_back=allow_t2_wb,
+                )
+                cold_t2_calls = 0
+                cold_regs, cold_maes, cold_costs = [], [], []
+                hard_regs, hard_maes = [], []
+
+                for pool_idx, pool in enumerate(cal_pools):
+                    for task in fold_tasks:
+                        q_text = task.description
+                        dec = ctrl.decide_with_caches(
+                            q_text,
+                            pool,
+                            t1_cache=t1_cache,
+                            t2_cache=t2_cache,
+                            strategy_override=None,
+                            schema_hash_str=s_hash,
+                            llm_provider=cfg.llm.provider,
+                            llm_model=cfg.llm.model,
+                            reasoner_mode="DirectWeightReasoner",
+                            llm_temperature=cfg.llm.temperature,
+                            tier1_label="decision",
+                            allow_write_back=(pool_idx == len(cal_pools) - 1),
+                        )
+                        reg = regret(pool.df, dec.ranking, task.weights, attrs)
+                        mae = float(np.mean(list(weight_mae(dec.weights, task.weights, attrs).values())))
+                        if dec.tier == "index":
+                            cost = 0.0
+                        elif dec.tier == "decision":
+                            cost = t1_unit_cost
+                        elif dec.tier == "llm":
+                            cold_t2_calls += 1
+                            cost = t1_unit_cost + _t2_cost_usd(
+                                dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model
+                            )
+                        else:
+                            raise ValueError(f"Unexpected cold-pass tier: {dec.tier!r}")
+                        cold_regs.append(reg)
+                        cold_maes.append(mae)
+                        cold_costs.append(cost)
+                        if task.tier == "hard":
+                            hard_regs.append(reg)
+                            hard_maes.append(mae)
+
+                warm_t0_hits = 0
+                warm_poison = 0
+                warm_tiers: List[str] = []
+                warm_regs, warm_maes, warm_costs, warm_lats = [], [], [], []
+                for pool_idx, pool in enumerate(cal_pools):
+                    for _, q_text, task in fold_queries:
+                        dec = ctrl.decide_with_caches(
+                            q_text,
+                            pool,
+                            t1_cache=t1_cache,
+                            t2_cache=t2_cache,
+                            strategy_override=None,
+                            schema_hash_str=s_hash,
+                            llm_provider=cfg.llm.provider,
+                            llm_model=cfg.llm.model,
+                            reasoner_mode="DirectWeightReasoner",
+                            llm_temperature=cfg.llm.temperature,
+                            tier1_label="decision",
+                            allow_write_back=True,
+                        )
+                        reg = regret(pool.df, dec.ranking, task.weights, attrs)
+                        mae = float(np.mean(list(weight_mae(dec.weights, task.weights, attrs).values())))
+                        if dec.tier == "index":
+                            cost = 0.0
+                            warm_t0_hits += 1
+                            if reg > 0.01:
+                                warm_poison += 1
+                        elif dec.tier == "decision":
+                            cost = t1_unit_cost
+                        else:
+                            cost = t1_unit_cost + _t2_cost_usd(
+                                dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model
+                            )
+                        warm_tiers.append(dec.tier)
+                        warm_regs.append(reg)
+                        warm_maes.append(mae)
+                        warm_costs.append(cost)
+                        warm_lats.append(dec.latency_seconds * 1000.0)
+                        if task.tier == "hard":
+                            hard_regs.append(reg)
+                            hard_maes.append(mae)
+
+                all_costs = cold_costs + warm_costs
+                all_regs = cold_regs + warm_regs
+                all_maes = cold_maes + warm_maes
+                pass_kinds = ["cold"] * len(cold_regs) + ["warm"] * len(warm_regs)
+                all_tiers = ["other"] * len(cold_regs) + warm_tiers
+                fold_cold_esc.append(cold_t2_calls / len(cold_regs))
+                fold_warm_t0_hit.append(warm_t0_hit_rate(all_tiers, pass_kinds))
+                fold_poison.append((warm_poison / warm_t0_hits) if warm_t0_hits > 0 else 0.0)
+                fold_hard_reg.append(float(np.mean(hard_regs)) if hard_regs else float(np.mean(all_regs)))
+                fold_hard_mae.append(float(np.mean(hard_maes)) if hard_maes else float(np.mean(all_maes)))
+                fold_overall_reg.append(float(np.mean(all_regs)))
+                fold_overall_mae.append(float(np.mean(all_maes)))
+                fold_cost_1k.append(float(np.mean(all_costs) * 1000.0))
+                fold_cold_cost_1k.append(float(np.mean(cold_costs) * 1000.0))
+                fold_warm_lat_p50.append(float(np.median(warm_lats)))
+
+            return {
+                "write_back_policy": policy,
+                "tau_t0": tau_t0,
+                "tau_t1": tau_esc,
+                "tau_write": tau_write,
+                "cold_t2_escalation_rate": float(np.mean(fold_cold_esc)),
+                "warm_t0_hit_rate": float(np.mean(fold_warm_t0_hit)),
+                "write_back_poison_rate": float(np.mean(fold_poison)),
+                "hard_regret": float(np.mean(fold_hard_reg)),
+                "hard_w_mae": float(np.mean(fold_hard_mae)),
+                "overall_regret": float(np.mean(fold_overall_reg)),
+                "overall_w_mae": float(np.mean(fold_overall_mae)),
+                "cost_per_1k_usd": float(np.mean(fold_cost_1k)),
+                "cold_cost_per_1k_usd": float(np.mean(fold_cold_cost_1k)),
+                "warm_lat_p50_ms": float(np.mean(fold_warm_lat_p50)),
+                "pre_ece": pre_ece,
+                "post_ece": post_ece,
+                "pre_brier": pre_brier,
+                "post_brier": post_brier,
+                "tau_write_crc_001": tau_write_crc_001,
+                "tau_write_crc_002": tau_write_crc_002,
+                "tau_write_crc_005": tau_write_crc_005,
+                "t2_crc_risk": t2_crc_risk,
+                "allow_tier2_write_back": allow_t2_wb,
+                "is_synthetic_data": False,
+            }
+
         for policy in POLICIES:
             for tau_t0 in tau_t0_grid:
                 for tau_esc in tau_esc_grid:
-                    t2_esc_errs = [
-                        1.0 if t2_eval[(q_text, p_i)][0] > 0.01 else 0.0
-                        for p_i in range(len(cal_pools))
-                        for _, q_text, _ in train_queries
-                        if t1_preds[q_text].confidence < tau_esc
-                    ]
-                    t2_crc_risk = ((sum(t2_esc_errs) + 1.0) / (len(t2_esc_errs) + 1.0)) if t2_esc_errs else 1.0
-                    allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
                     write_grid = [tau_esc] if policy == "ungated" else [tw for tw in tau_write_grid if tw >= tau_esc]
                     if not write_grid:
                         write_grid = [tau_esc]
                     for tau_write in write_grid:
-                        fold_cold_esc: List[float] = []
-                        fold_warm_t0_hit: List[float] = []
-                        fold_poison: List[float] = []
-                        fold_hard_reg: List[float] = []
-                        fold_hard_mae: List[float] = []
-                        fold_overall_reg: List[float] = []
-                        fold_overall_mae: List[float] = []
-                        fold_cost_1k: List[float] = []
-                        fold_cold_cost_1k: List[float] = []
-                        fold_warm_lat_p50: List[float] = []
-
-                        for fold_tasks in train_folds:
-                            fold_queries = _task_queries(fold_tasks)
-                            if idx_db_path.exists():
-                                idx_db_path.unlink()
-                            ctrl = CascadeController(
-                                agent_controller=t2_ctrl,
-                                semantic_index=SemanticIndex(idx_db_path, embedder),
-                                system1_model=t1_model,
-                                similarity_threshold=tau_t0,
-                                confidence_threshold=tau_esc,
-                                write_back_tier1=True,
-                                write_back_confidence_threshold=(0.0 if policy == "ungated" else tau_write),
-                                allow_tier2_write_back=allow_t2_wb,
-                            )
-                            cold_t2_calls = 0
-                            cold_regs, cold_maes, cold_costs = [], [], []
-                            hard_regs, hard_maes = [], []
-
-                            for pool_idx, pool in enumerate(cal_pools):
-                                for task in fold_tasks:
-                                    q_text = task.description
-                                    dec = ctrl.decide_with_caches(
-                                        q_text,
-                                        pool,
-                                        t1_cache=t1_cache,
-                                        t2_cache=t2_cache,
-                                        strategy_override="weighted_sum",
-                                        schema_hash_str=s_hash,
-                                        llm_provider=cfg.llm.provider,
-                                        llm_model=cfg.llm.model,
-                                        reasoner_mode="DirectWeightReasoner",
-                                        llm_temperature=cfg.llm.temperature,
-                                        tier1_label="decision",
-                                        allow_write_back=(pool_idx == len(cal_pools) - 1),
-                                    )
-                                    reg = regret(pool.df, dec.ranking, task.weights, attrs)
-                                    mae = float(np.mean(list(weight_mae(dec.weights, task.weights, attrs).values())))
-                                    if dec.tier == "index":
-                                        cost = 0.0
-                                    elif dec.tier == "decision":
-                                        cost = t1_unit_cost
-                                    elif dec.tier == "llm":
-                                        cold_t2_calls += 1
-                                        cost = t1_unit_cost + _t2_cost_usd(
-                                            dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model
-                                        )
-                                    else:
-                                        raise ValueError(f"Unexpected cold-pass tier: {dec.tier!r}")
-                                    cold_regs.append(reg)
-                                    cold_maes.append(mae)
-                                    cold_costs.append(cost)
-                                    if task.tier == "hard":
-                                        hard_regs.append(reg)
-                                        hard_maes.append(mae)
-
-                            warm_t0_hits = 0
-                            warm_poison = 0
-                            warm_tiers: List[str] = []
-                            warm_regs, warm_maes, warm_costs, warm_lats = [], [], [], []
-                            for pool_idx, pool in enumerate(cal_pools):
-                                for _, q_text, task in fold_queries:
-                                    dec = ctrl.decide_with_caches(
-                                        q_text,
-                                        pool,
-                                        t1_cache=t1_cache,
-                                        t2_cache=t2_cache,
-                                        strategy_override="weighted_sum",
-                                        schema_hash_str=s_hash,
-                                        llm_provider=cfg.llm.provider,
-                                        llm_model=cfg.llm.model,
-                                        reasoner_mode="DirectWeightReasoner",
-                                        llm_temperature=cfg.llm.temperature,
-                                        tier1_label="decision",
-                                        allow_write_back=True,
-                                    )
-                                    reg = regret(pool.df, dec.ranking, task.weights, attrs)
-                                    mae = float(np.mean(list(weight_mae(dec.weights, task.weights, attrs).values())))
-                                    if dec.tier == "index":
-                                        cost = 0.0
-                                        warm_t0_hits += 1
-                                        if reg > 0.01:
-                                            warm_poison += 1
-                                    elif dec.tier == "decision":
-                                        cost = t1_unit_cost
-                                    else:
-                                        cost = t1_unit_cost + _t2_cost_usd(
-                                            dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model
-                                        )
-                                    warm_tiers.append(dec.tier)
-                                    warm_regs.append(reg)
-                                    warm_maes.append(mae)
-                                    warm_costs.append(cost)
-                                    warm_lats.append(dec.latency_seconds * 1000.0)
-                                    if task.tier == "hard":
-                                        hard_regs.append(reg)
-                                        hard_maes.append(mae)
-
-                            all_costs = cold_costs + warm_costs
-                            all_regs = cold_regs + warm_regs
-                            all_maes = cold_maes + warm_maes
-                            pass_kinds = ["cold"] * len(cold_regs) + ["warm"] * len(warm_regs)
-                            all_tiers = ["other"] * len(cold_regs) + warm_tiers
-                            fold_cold_esc.append(cold_t2_calls / len(cold_regs))
-                            fold_warm_t0_hit.append(warm_t0_hit_rate(all_tiers, pass_kinds))
-                            fold_poison.append((warm_poison / warm_t0_hits) if warm_t0_hits > 0 else 0.0)
-                            fold_hard_reg.append(float(np.mean(hard_regs)) if hard_regs else float(np.mean(all_regs)))
-                            fold_hard_mae.append(float(np.mean(hard_maes)) if hard_maes else float(np.mean(all_maes)))
-                            fold_overall_reg.append(float(np.mean(all_regs)))
-                            fold_overall_mae.append(float(np.mean(all_maes)))
-                            fold_cost_1k.append(float(np.mean(all_costs) * 1000.0))
-                            fold_cold_cost_1k.append(float(np.mean(cold_costs) * 1000.0))
-                            fold_warm_lat_p50.append(float(np.median(warm_lats)))
-
-                        grid_rows.append(
-                            {
-                                "write_back_policy": policy,
-                                "tau_t0": tau_t0,
-                                "tau_t1": tau_esc,
-                                "tau_write": tau_write,
-                                "cold_t2_escalation_rate": float(np.mean(fold_cold_esc)),
-                                "warm_t0_hit_rate": float(np.mean(fold_warm_t0_hit)),
-                                "write_back_poison_rate": float(np.mean(fold_poison)),
-                                "hard_regret": float(np.mean(fold_hard_reg)),
-                                "hard_w_mae": float(np.mean(fold_hard_mae)),
-                                "overall_regret": float(np.mean(fold_overall_reg)),
-                                "overall_w_mae": float(np.mean(fold_overall_mae)),
-                                "cost_per_1k_usd": float(np.mean(fold_cost_1k)),
-                                "cold_cost_per_1k_usd": float(np.mean(fold_cold_cost_1k)),
-                                "warm_lat_p50_ms": float(np.mean(fold_warm_lat_p50)),
-                                "pre_ece": pre_ece,
-                                "post_ece": post_ece,
-                                "pre_brier": pre_brier,
-                                "post_brier": post_brier,
-                                "tau_write_crc_001": tau_write_crc_001,
-                                "tau_write_crc_002": tau_write_crc_002,
-                                "tau_write_crc_005": tau_write_crc_005,
-                                "t2_crc_risk": t2_crc_risk,
-                                "allow_tier2_write_back": allow_t2_wb,
-                                "is_synthetic_data": False,
-                            }
-                        )
+                        grid_rows.append(_eval_train_cv_point(policy, tau_t0, tau_esc, tau_write))
 
         grid_df = pd.DataFrame(grid_rows)
         runs_dir = Path(args.runs_dir) if args.runs_dir else Path(cfg.paths.runs_dir)
@@ -437,6 +442,25 @@ def main() -> int:
         t1_local.warmup()
 
         best_tau_t0 = float(best["tau_t0"])
+        best_tau_write_grid = float(best["tau_write"])
+        target_cost_1k = float(cfg.pricing.tier1_per_1k_calls_usd)
+        cm_grid = [0.40, 0.50, 0.60, 0.80] if args.dry_run else sorted(set(TAU_ESC_GRID) | {0.35, 0.40, 0.45})
+        cm_rows: List[Dict[str, Any]] = []
+        existing_cm = gated[(gated["tau_t0"] == best_tau_t0) & (gated["tau_write"] == best_tau_write_grid)]
+        existing_by_tau = {round(float(r["tau_t1"]), 4): r.to_dict() for _, r in existing_cm.iterrows()}
+        for tau_cm in cm_grid:
+            k_tau = round(float(tau_cm), 4)
+            if k_tau in existing_by_tau:
+                cm_rows.append(existing_by_tau[k_tau])
+            else:
+                cm_rows.append(_eval_train_cv_point("gated", best_tau_t0, float(tau_cm), best_tau_write_grid))
+        cm_df = pd.DataFrame(cm_rows)
+        cm_df["cost_gap"] = (cm_df["cost_per_1k_usd"] - target_cost_1k).abs()
+        best_cm = cm_df.sort_values(
+            by=["cost_gap", "hard_regret", "tau_t1"],
+            ascending=[True, True, True],
+        ).iloc[0]
+
         margin_rows: List[Dict[str, Any]] = []
         m_idx_path = tmp_dir / "margin_idx.db"
         for tau_m in tau_margin_grid:
@@ -462,7 +486,7 @@ def main() -> int:
                         pool,
                         t1_cache=None,
                         t2_cache=t2_cache,
-                        strategy_override="weighted_sum",
+                        strategy_override=None,
                         schema_hash_str=s_hash,
                         llm_provider=cfg.llm.provider,
                         llm_model=cfg.llm.model,
@@ -488,7 +512,7 @@ def main() -> int:
                         pool,
                         t1_cache=None,
                         t2_cache=t2_cache,
-                        strategy_override="weighted_sum",
+                        strategy_override=None,
                         schema_hash_str=s_hash,
                         llm_provider=cfg.llm.provider,
                         llm_model=cfg.llm.model,
@@ -523,6 +547,9 @@ def main() -> int:
         locked = {
             "tau_t0_star": float(best["tau_t0"]),
             "tau_t1_star": float(best["tau_t1"]),
+            "tau_t1_cost_matched": float(best_cm["tau_t1"]),
+            "tau_t1_cost_matched_target_usd_per_1k": float(target_cost_1k),
+            "tau_t1_cost_matched_train_cost_per_1k_usd": float(best_cm["cost_per_1k_usd"]),
             "tau_write_star": float(max(tau_write_crc_005, float(best["tau_write"]))),
             "tau_write_grid_star": float(best["tau_write"]),
             "tau_write_crc_alpha_001": float(tau_write_crc_001),
