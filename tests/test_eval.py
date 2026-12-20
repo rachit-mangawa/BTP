@@ -511,3 +511,74 @@ def test_build_no_query_untouched_table_and_export(tmp_path):
     assert math.isnan(row["deterministic_fallback_pct"])
     assert math.isnan(row["max_single_query_regret"])
     assert math.isnan(row["p99_latency_ms"])
+
+
+@pytest.fixture
+def sample_pool() -> CandidatePool:
+    import numpy as np
+    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+
+    rng = np.random.default_rng(7)
+    data = rng.uniform(0.1, 0.9, size=(20, len(CLOUD_IAAS_ATTRIBUTE_COLUMNS)))
+    df = pd.DataFrame(data, columns=CLOUD_IAAS_ATTRIBUTE_COLUMNS, index=[f"svc_{i}" for i in range(20)])
+    return CandidatePool(df=df, attribute_cols=CLOUD_IAAS_ATTRIBUTE_COLUMNS)
+
+
+def test_correlated_missingness_drops_block(sample_pool):
+    from cascade_qos.eval.stress import inject_correlated_missingness
+
+    corrupted = inject_correlated_missingness(sample_pool, col="network_gbps", frac=0.25, seed=42)
+    assert corrupted.df["network_gbps"].isna().sum() >= 1
+    assert sample_pool.df["network_gbps"].isna().sum() == 0
+    other_cols = [c for c in sample_pool.attribute_cols if c != "network_gbps"]
+    assert corrupted.df[other_cols].isna().sum().sum() == 0
+
+
+def test_run_stage4_stress_dry_run(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    project_root = Path(__file__).resolve().parents[1]
+    script_path = project_root / "experiments" / "run_stage4_stress.py"
+    runs_dir = tmp_path / "runs"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--dry-run",
+            "--config",
+            str(project_root / "config.yaml"),
+            "--runs-dir",
+            str(runs_dir),
+        ],
+        cwd=str(project_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+    sc_path = runs_dir / "stage4_scalability.csv"
+    miss_path = runs_dir / "stage4_missingness.csv"
+    onl_path = runs_dir / "stage4_online_stream.csv"
+    assert sc_path.exists()
+    assert miss_path.exists()
+    assert onl_path.exists()
+
+    sc_df = pd.read_csv(sc_path)
+    miss_df = pd.read_csv(miss_path)
+    onl_df = pd.read_csv(onl_path)
+
+    assert set(sc_df["pool_size"].unique()) == {25, 100, 500, 2507}
+    assert not sc_df["is_synthetic_data"].any()
+
+    assert "mcar" in set(miss_df["missingness_type"].unique())
+    assert "correlated" in set(miss_df["missingness_type"].unique())
+    assert {0.1, 0.25}.issubset(set(miss_df["missing_fraction"].unique()))
+    assert not miss_df["is_synthetic_data"].any()
+
+    assert len(onl_df) >= 10
+    assert onl_df["phase"].nunique() >= 2
+    assert "cache_evictions" in onl_df.columns
+    assert not onl_df["is_synthetic_data"].any()

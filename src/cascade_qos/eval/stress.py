@@ -268,3 +268,29 @@ def run_threshold_grid_protocol(
                 "cost_per_1k_usd": cost_1k,
             })
     return pd.DataFrame(rows)
+
+
+def inject_correlated_missingness(
+    pool: CandidatePool,
+    col: str,
+    frac: float,
+    seed: int,
+) -> CandidatePool:
+    """Drop an entire metric column for a contiguous block of instances (correlated outage)."""
+    if col not in pool.df.columns:
+        raise KeyError(f"Column {col!r} not in candidate pool")
+    if not 0.0 <= frac <= 1.0:
+        raise ValueError(f"frac must be in [0.0, 1.0], got {frac}")
+    out_df = pool.df.copy()
+    n = len(out_df)
+    if n > 0 and frac > 0.0:
+        block_len = min(n, max(1, int(round(frac * n))))
+        rng = np.random.default_rng(seed)
+        start = int(rng.integers(0, n - block_len + 1))
+        col_idx = out_df.columns.get_loc(col)
+        out_df.iloc[start : start + block_len, col_idx] = np.nan
+    return CandidatePool(
+        df=out_df,
+        attribute_cols=pool.attribute_cols,
+        is_synthetic_data=pool.is_synthetic_data,
+    )
