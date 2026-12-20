@@ -65,6 +65,10 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
     r_test = _run_exp(
         "run_stage4_cascade_test.py",
         "--dry-run",
+        "--n-pools",
+        "4",
+        "--n-stream-seeds",
+        "2",
         "--runs-dir",
         str(runs_dir),
         "--locked-params",
@@ -78,6 +82,7 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
     test_df = pd.read_csv(test_csv)
     assert not bool(test_df["is_synthetic_data"].any())
     assert "laya" not in set(test_df["tier_used"].astype(str))
+    assert test_df["pool_seed"].nunique() == 4
 
     r_drift = _run_exp(
         "run_stage4_wsdream2_drift.py",

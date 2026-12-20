@@ -181,6 +181,10 @@ class NonDecoupledLLMCascade:
         confidence_threshold: float = 0.70,
         max_parse_retries: int = 1,
         degenerate_threshold: Optional[float] = None,
+        small_model_name: str = "small",
+        large_model_name: str = "large",
+        temperature: float = 0.0,
+        use_cache: bool = True,
     ) -> None:
         self.small_backend = small_backend
         self.large_backend = large_backend
@@ -189,6 +193,11 @@ class NonDecoupledLLMCascade:
         self.confidence_threshold = float(confidence_threshold)
         self.max_parse_retries = int(max_parse_retries)
         self.degenerate_threshold = degenerate_threshold
+        self.small_model_name = str(small_model_name)
+        self.large_model_name = str(large_model_name)
+        self.temperature = float(temperature)
+        self.use_cache = bool(use_cache)
+        self._cache: Dict[Tuple[str, str, str, float], NonDecoupledCascadeResult] = {}
 
     def _build_schema(self) -> Dict[str, Any]:
         weight_props = {c: {"type": "number"} for c in self.attribute_cols}
@@ -266,6 +275,30 @@ class NonDecoupledLLMCascade:
         candidate_pool: CandidatePool,
         strategy_override: Optional[str] = None,
     ) -> NonDecoupledCascadeResult:
+        cache_key = (self.small_model_name, self.large_model_name, task_description, self.temperature)
+        if self.use_cache and cache_key in self._cache:
+            cached = self._cache[cache_key]
+            effective_strategy = strategy_override or cached.strategy
+            ranking = score_pool(candidate_pool, cached.weights, effective_strategy)
+            return NonDecoupledCascadeResult(
+                weights=dict(cached.weights),
+                strategy=effective_strategy,
+                tier=cached.tier,
+                escalated=cached.escalated,
+                confidence=cached.confidence,
+                fallback_triggered=cached.fallback_triggered,
+                fallback_reason=cached.fallback_reason,
+                latency_seconds=cached.latency_seconds,
+                small_prompt_tokens=cached.small_prompt_tokens,
+                small_completion_tokens=cached.small_completion_tokens,
+                large_prompt_tokens=cached.large_prompt_tokens,
+                large_completion_tokens=cached.large_completion_tokens,
+                prompt_tokens=cached.prompt_tokens,
+                completion_tokens=cached.completion_tokens,
+                ranking=ranking,
+                justification=cached.justification,
+            )
+
         t0 = time.perf_counter()
         perception = summarize_pool(candidate_pool)
 
@@ -292,7 +325,7 @@ class NonDecoupledLLMCascade:
         ranking = score_pool(candidate_pool, final_val.weights, effective_strategy)
         latency_s = max(0.0, time.perf_counter() - t0)
 
-        return NonDecoupledCascadeResult(
+        result = NonDecoupledCascadeResult(
             weights=final_val.weights,
             strategy=effective_strategy,
             tier=tier,
@@ -310,3 +343,6 @@ class NonDecoupledLLMCascade:
             ranking=ranking,
             justification=final_val.justification,
         )
+        if self.use_cache:
+            self._cache[cache_key] = result
+        return result

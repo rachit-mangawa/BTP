@@ -197,6 +197,7 @@ def main() -> int:
             k_memory=cfg.agent.k_memory,
             reasoning_strategy=DirectWeightReasoner(archetypes=None),
         )
+        small_model_name = args.small_model or cfg.llm.model
         non_decoupled = NonDecoupledLLMCascade(
             small_backend=small_backend,
             large_backend=t2_backend,
@@ -204,9 +205,12 @@ def main() -> int:
             tool_menu=tool_menu,
             confidence_threshold=tau_t1,
             max_parse_retries=1,
+            small_model_name=small_model_name,
+            large_model_name=cfg.llm.model,
+            temperature=cfg.llm.temperature,
+            use_cache=True,
         )
         t1_unit_cost = cfg.pricing.tier1_per_1k_calls_usd / 1000.0
-        small_model_name = args.small_model or cfg.llm.model
 
         score_pool(test_pools[0], {c: 1.0 / len(attrs) for c in attrs}, "weighted_sum")
 
@@ -363,10 +367,11 @@ def main() -> int:
             )
 
             seen_tasks: set[str] = set()
-            pool = test_pools[s_idx % len(test_pools)]
-            pool_seed = base_seed + 10 + (s_idx % len(test_pools))
 
-            for q_kind, q_text, task in shuffled_stream:
+            for q_idx, (q_kind, q_text, task) in enumerate(shuffled_stream):
+                p_idx = (s_idx + q_idx) % len(test_pools)
+                pool = test_pools[p_idx]
+                pool_seed = base_seed + 10 + p_idx
                 pass_kind = "warm" if task.task_key in seen_tasks else "cold"
                 seen_tasks.add(task.task_key)
 

@@ -662,6 +662,16 @@ def test_non_decoupled_llm_cascade_validation_and_escalation():
     assert res_hi.latency_seconds >= 0.0
     assert sum(res_hi.weights.values()) == pytest.approx(1.0, abs=1e-6)
 
+    # 1b. Repeated identical query on a different pool hits memoization cache without re-calling backends
+    pool2 = CandidatePool(pd.DataFrame([{c: 0.4 for c in attrs}, {c: 0.8 for c in attrs}], index=["a0", "a1"]), attrs)
+    res_hi_cached = casc_hi.decide("balanced workload", pool2, strategy_override="weighted_sum")
+    assert small_hi.calls == 1
+    assert large_unused.calls == 0
+    assert res_hi_cached.prompt_tokens == res_hi.prompt_tokens
+    assert res_hi_cached.completion_tokens == res_hi.completion_tokens
+    assert res_hi_cached.latency_seconds == res_hi.latency_seconds
+    assert list(res_hi_cached.ranking.sort_values(ascending=False).index) == ["a1", "a0"]
+
     # 2. Low-confidence valid small -> escalates to large
     small_lo = _CountingMockBackend([
         json.dumps({"weights": w, "strategy": "weighted_sum", "justification": "unsure", "confidence": 0.40})
