@@ -13,6 +13,8 @@ venv/
 env/
 .env
 .agents/
+skills-lock.json
+btp_report/
 
 # Tooling Caches
 .pytest_cache/
@@ -21,6 +23,8 @@ env/
 .coverage
 coverage.xml
 htmlcov/
+.worktrees/
+.superpowers/
 
 # Reproducible Datasets & Runtime State
 /data/
