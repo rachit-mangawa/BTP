@@ -408,6 +408,9 @@ class CloudIaaSTask:
     archetype_key: Optional[str]
     description: str
     weights: Weights
+    family_id: str = ""
+    is_ood: bool = False
+    paraphrases: tuple[str, ...] = ()
 
 
 CLOUD_IAAS_GLOBAL_FIXED_WEIGHTS: Weights = {
@@ -642,6 +645,30 @@ def get_cloud_iaas_lookup_weights(
         similarity_cutoff,
         profiles=CLOUD_IAAS_TASK_PROFILES,
     )
+
+
+def _build_cloud_iaas_splits() -> Dict[str, List[CloudIaaSTask]]:
+    from cascade_qos.data.cloud_iaas_splits import _CAL_SPECS, _TEST_SPECS, _TRAIN_SPECS
+
+    splits: Dict[str, List[CloudIaaSTask]] = {}
+    for split_name, specs in (("train", _TRAIN_SPECS), ("cal", _CAL_SPECS), ("test", _TEST_SPECS)):
+        splits[split_name] = [
+            CloudIaaSTask(
+                task_key=task_key,
+                tier=tier,
+                archetype_key=archetype_key,
+                description=description,
+                weights=dict(weights),
+                family_id=family_id,
+                is_ood=is_ood,
+                paraphrases=paraphrases,
+            )
+            for task_key, family_id, tier, archetype_key, is_ood, description, paraphrases, weights in specs
+        ]
+    return splits
+
+
+CLOUD_IAAS_SPLITS: Dict[str, List[CloudIaaSTask]] = _build_cloud_iaas_splits()
 
 
 _validate_table(TASK_LOOKUP_TABLE, GLOBAL_FIXED_WEIGHTS, QWS_ATTRIBUTE_COLUMNS)

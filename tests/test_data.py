@@ -236,3 +236,32 @@ def test_cloud_iaas_tasks_and_lookup_fallback(tmp_path):
         )
         == "baseline_error"
     )
+
+
+def test_family_disjoint_split_has_zero_overlap():
+    from cascade_qos.data.tasks import CLOUD_IAAS_SPLITS
+    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+
+    assert set(CLOUD_IAAS_SPLITS.keys()) == {"train", "cal", "test"}
+
+    f_train = {t.family_id for t in CLOUD_IAAS_SPLITS["train"]}
+    f_cal = {t.family_id for t in CLOUD_IAAS_SPLITS["cal"]}
+    f_test = {t.family_id for t in CLOUD_IAAS_SPLITS["test"]}
+    assert len(f_train) >= 25 and len(f_cal) >= 50 and len(f_test) >= 50
+    assert f_train.isdisjoint(f_cal) and f_cal.isdisjoint(f_test) and f_train.isdisjoint(f_test)
+
+    total_strings = sum(1 + len(t.paraphrases) for split in CLOUD_IAAS_SPLITS.values() for t in split)
+    assert total_strings >= 250
+
+    assert all(not t.is_ood for t in CLOUD_IAAS_SPLITS["train"])
+    assert all(not t.is_ood for t in CLOUD_IAAS_SPLITS["cal"])
+    assert any(t.is_ood for t in CLOUD_IAAS_SPLITS["test"])
+
+    for split_name, tasks in CLOUD_IAAS_SPLITS.items():
+        for t in tasks:
+            assert t.family_id, f"{t.task_key} in {split_name} missing family_id"
+            assert len(t.paraphrases) >= 1, f"{t.task_key} in {split_name} needs >= 2 total strings"
+            assert set(t.weights.keys()) == set(CLOUD_IAAS_ATTRIBUTE_COLUMNS)
+            assert all(v >= 0.0 for v in t.weights.values())
+            assert sum(t.weights.values()) == pytest.approx(1.0)
+

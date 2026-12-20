@@ -27,6 +27,7 @@ from cascade_qos.data.qws import (
 from cascade_qos.data.tasks import (
     CLOUD_IAAS_GLOBAL_FIXED_WEIGHTS,
     CLOUD_IAAS_LOOKUP_TABLE,
+    CLOUD_IAAS_SPLITS,
     CLOUD_IAAS_TASK_PROFILE_BY_KEY,
     CLOUD_IAAS_TASK_PROFILES,
     CLOUD_IAAS_TASKS,
@@ -98,6 +99,7 @@ __all__ = [
     "sample_cloud_iaas_pool",
     "CloudIaaSTask",
     "CLOUD_IAAS_TASKS",
+    "CLOUD_IAAS_SPLITS",
     "CLOUD_IAAS_TASK_PROFILES",
     "CLOUD_IAAS_TASK_PROFILE_BY_KEY",
     "CLOUD_IAAS_LOOKUP_TABLE",
