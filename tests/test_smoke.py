@@ -18,11 +18,11 @@ def test_experiments_dry_run_smoke(tmp_path):
     sweep_csv = tmp_path / "tables" / "cost_quality_curve.csv"
     stab_csv = tmp_path / "tables" / "stability_check.csv"
 
-    r1 = _run_exp("run_stable.py", "--dry-run", "--n-pools", "2", "--output-csv", str(stable_csv))
+    r1 = _run_exp("legacy/run_stable.py", "--dry-run", "--n-pools", "2", "--output-csv", str(stable_csv))
     assert r1.returncode == 0, r1.stderr
     assert stable_csv.exists()
 
-    r2 = _run_exp("run_sweep.py", "--dry-run", "--n-pools", "2", "--output-csv", str(sweep_csv))
+    r2 = _run_exp("legacy/run_sweep.py", "--dry-run", "--n-pools", "2", "--output-csv", str(sweep_csv))
     assert r2.returncode == 0, r2.stderr
     assert sweep_csv.exists()
 

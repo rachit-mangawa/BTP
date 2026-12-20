@@ -106,16 +106,6 @@ drift:
   degradation_magnitude: 0.75
   seed: 5000
 
-sweep:
-  n_pools: 3
-  pool_size: 25
-  seed: 1000
-  thresholds: [0.0, 0.60, 0.65, 0.68, 0.70, 0.72, 0.75, 0.78, 0.80, 0.85, 0.90, 0.95, 1.0]
-  random_router_trials: 200
-  random_router_seed: 42
-  n_profiles: 6
-  n_held_out: 4
-
 stability:
   stability_repeats: 5
   n_tasks: 6
