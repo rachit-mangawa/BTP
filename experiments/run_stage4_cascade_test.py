@@ -68,7 +68,7 @@ def main() -> int:
     tau_t1 = float(locked["tau_t1_star"])
     tau_write = float(locked.get("tau_write_star", cfg.cascade.write_back_confidence_threshold))
     tau_margin = float(locked.get("tau_margin_star", args.local_margin_threshold))
-    allow_t2_wb = bool(locked.get("allow_tier2_write_back", False))
+    allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
 
     base_seed = cfg.cloud_iaas.seed
     pool_size = cfg.cloud_iaas.pool_size
@@ -257,7 +257,7 @@ def main() -> int:
             confidence_threshold=args.local_margin_threshold,
             write_back_tier1=True,
             write_back_confidence_threshold=0.0,
-            allow_tier2_write_back=True,
+            allow_tier2_write_back=False,
         )
         ctrl_margin = CascadeController(
             agent_controller=t2_ctrl,
@@ -267,7 +267,7 @@ def main() -> int:
             confidence_threshold=tau_margin,
             write_back_tier1=True,
             write_back_confidence_threshold=0.0,
-            allow_tier2_write_back=True,
+            allow_tier2_write_back=False,
         )
 
         # Cold Pass (pools x tasks; index is empty so cold=True, only p_idx==0 writes back for warm pass)

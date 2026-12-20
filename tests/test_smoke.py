@@ -58,6 +58,9 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
     assert locked_json.exists()
     grid_df = pd.read_csv(grid_csv)
     assert not bool(grid_df["is_synthetic_data"].any())
+    assert not bool(grid_df["allow_tier2_write_back"].any())
+    locked_data = json.loads(locked_json.read_text(encoding="utf-8"))
+    assert locked_data["allow_tier2_write_back"] is False
 
     r_test = _run_exp(
         "run_stage4_cascade_test.py",

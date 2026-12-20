@@ -61,7 +61,7 @@ def main() -> int:
     tau_t0 = float(locked.get("tau_t0_star", cfg.cascade.similarity_threshold))
     tau_t1 = float(locked.get("tau_t1_star", cfg.cascade.confidence_threshold))
     tau_write = float(locked.get("tau_write_star", cfg.cascade.write_back_confidence_threshold))
-    allow_t2_wb = bool(locked.get("allow_tier2_write_back", False))
+    allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
 
     n_trials = args.n_trials if args.n_trials is not None else (2 if args.dry_run else 10)
     n_rounds = 6 if args.dry_run else args.n_rounds

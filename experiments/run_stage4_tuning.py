@@ -240,7 +240,7 @@ def main() -> int:
                         if t1_preds[q_text].confidence < tau_esc
                     ]
                     t2_crc_risk = ((sum(t2_esc_errs) + 1.0) / (len(t2_esc_errs) + 1.0)) if t2_esc_errs else 1.0
-                    allow_t2_wb = policy == "ungated" or t2_crc_risk <= 0.01
+                    allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
                     write_grid = [tau_esc] if policy == "ungated" else [tw for tw in tau_write_grid if tw >= tau_esc]
                     if not write_grid:
                         write_grid = [tau_esc]
@@ -276,17 +276,21 @@ def main() -> int:
                                     reasoner_mode="DirectWeightReasoner",
                                     llm_temperature=cfg.llm.temperature,
                                     tier1_label="decision",
-                                    allow_write_back=(pool_idx == 0),
+                                    allow_write_back=(pool_idx == len(cal_pools) - 1),
                                 )
                                 reg = regret(pool.df, dec.ranking, task.weights, attrs)
                                 mae = float(np.mean(list(weight_mae(dec.weights, task.weights, attrs).values())))
-                                if dec.tier == "decision":
+                                if dec.tier == "index":
+                                    cost = 0.0
+                                elif dec.tier == "decision":
                                     cost = t1_unit_cost
-                                else:
+                                elif dec.tier == "llm":
                                     cold_t2_calls += 1
                                     cost = t1_unit_cost + _t2_cost_usd(
                                         dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model
                                     )
+                                else:
+                                    raise ValueError(f"Unexpected cold-pass tier: {dec.tier!r}")
                                 lat = dec.latency_seconds * 1000.0
                                 cold_regs.append(reg)
                                 cold_maes.append(mae)
@@ -409,7 +413,7 @@ def main() -> int:
                 confidence_threshold=tau_m,
                 write_back_tier1=True,
                 write_back_confidence_threshold=0.0,
-                allow_tier2_write_back=True,
+                allow_tier2_write_back=False,
             )
             m_hard_regs: List[float] = []
             m_all_regs: List[float] = []
@@ -428,7 +432,7 @@ def main() -> int:
                         reasoner_mode="DirectWeightReasoner",
                         llm_temperature=cfg.llm.temperature,
                         tier1_label="local_embed",
-                        allow_write_back=(pool_idx == 0),
+                        allow_write_back=(pool_idx == len(cal_pools) - 1),
                     )
                     reg = regret(pool.df, dec.ranking, task.weights, attrs)
                     cost = (
