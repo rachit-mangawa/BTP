@@ -256,8 +256,8 @@ def main() -> int:
             similarity_threshold=tau_t0,
             confidence_threshold=args.local_margin_threshold,
             write_back_tier1=True,
-            write_back_confidence_threshold=0.0,
-            allow_tier2_write_back=False,
+            write_back_confidence_threshold=args.local_margin_threshold,
+            allow_tier2_write_back=allow_t2_wb,
         )
         ctrl_margin = CascadeController(
             agent_controller=t2_ctrl,
@@ -266,8 +266,8 @@ def main() -> int:
             similarity_threshold=tau_t0,
             confidence_threshold=tau_margin,
             write_back_tier1=True,
-            write_back_confidence_threshold=0.0,
-            allow_tier2_write_back=False,
+            write_back_confidence_threshold=tau_margin,
+            allow_tier2_write_back=allow_t2_wb,
         )
 
         # Cold Pass (pools x tasks; index is empty so cold=True, only p_idx==0 writes back for warm pass)
@@ -334,7 +334,10 @@ def main() -> int:
                     "DirectWeightReasoner", s_hash, cfg.llm.temperature, strategy_override="weighted_sum",
                 )
                 c2 = _t2_cost_usd(p2.input_tokens, p2.output_tokens, cfg.pricing, cfg.llm.model)
-                _record("agent_full_t2", "warm", q_kind, task, pool, pool_seed, p2.weights, "llm", p2.latency_ms + 0.8, 0.0, c2, p2.fallback_triggered)
+                t_s = time.perf_counter()
+                score_pool(pool, p2.weights, "weighted_sum")
+                s_ms = (time.perf_counter() - t_s) * 1000.0
+                _record("agent_full_t2", "warm", q_kind, task, pool, pool_seed, p2.weights, "llm", p2.latency_ms + s_ms, 0.0, c2, p2.fallback_triggered)
 
                 for m_name, ctrl_m, t1_c, t1_lbl, has_t1_c in (
                     ("cascade_full_t0_t1_t2", ctrl_cloud, t1_cache, "decision", True),

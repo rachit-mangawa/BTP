@@ -350,3 +350,22 @@ def test_expected_calibration_error_and_brier_score():
     assert brier_score([0.0, 1.0], [0.0, 1.0]) == pytest.approx(0.0)
     assert binary_expected_calibration_error([0.8, 0.8], [0.0, 1.0]) == pytest.approx(0.3)
     assert brier_score([0.8, 0.8], [0.0, 1.0]) == pytest.approx(0.34)
+
+
+def test_mcdm_oracle_uses_common_utility_scale(synthetic_qws_normalized):
+    from cascade_qos.eval.metrics import best_per_pool_oracle_utility
+
+    sample_cols = QWS_ATTRIBUTE_COLUMNS
+    sample_pool = CandidatePool(synthetic_qws_normalized.iloc[:15].copy(), sample_cols)
+    sample_weights = TASK_LOOKUP_TABLE["streaming"]
+    u = best_per_pool_oracle_utility(sample_pool, sample_weights, sample_cols)
+    assert 0.0 <= u <= 1.0
+
+    # Verify common weighted-sum utility scale (not raw TOPSIS closeness=1.0)
+    crafted_df = pd.DataFrame(
+        {"a": [0.6, 0.2], "b": [0.6, 0.2]},
+        index=["s0", "s1"],
+    )
+    crafted_pool = CandidatePool(crafted_df, ["a", "b"])
+    u_crafted = best_per_pool_oracle_utility(crafted_pool, {"a": 0.5, "b": 0.5}, ["a", "b"])
+    assert u_crafted == pytest.approx(0.6)

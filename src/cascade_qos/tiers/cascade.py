@@ -5,6 +5,8 @@ import threading
 import time
 from typing import TYPE_CHECKING, Dict, Optional
 
+import numpy as np
+
 from cascade_qos.mcdm.dispatch import score_pool
 from cascade_qos.tiers.tier0_index import SemanticIndex
 from cascade_qos.tiers.tier2_llm import AgentController, new_record_id
@@ -14,6 +16,81 @@ from cascade_qos.types import CandidatePool, CascadeDecision, PoolPerception, Sy
 if TYPE_CHECKING:
     from cascade_qos.tiers.tier1_cache import Tier1DecisionCache
     from cascade_qos.tiers.tier2_llm import Tier2LLMCache
+
+
+def compute_pool_perception(pool: CandidatePool) -> PoolPerception:
+    """Compute lightweight PoolPerception (outlier_fraction, conflict_score, variance, missing_fraction)."""
+    attrs = list(pool.attribute_cols)
+    n = len(pool.df)
+    m = len(attrs)
+    if n == 0 or m == 0:
+        return PoolPerception(
+            n_candidates=n,
+            attribute_cols=attrs,
+            variance={c: 0.0 for c in attrs},
+            pairwise_correlation={},
+            conflict_score=0.0,
+            outlier_fraction=0.0,
+            missing_fraction=0.0,
+        )
+
+    X = pool.to_numpy()
+    variance = {}
+    for idx, c in enumerate(attrs):
+        col = X[:, idx]
+        valid_vals = col[~np.isnan(col)]
+        variance[c] = float(np.var(valid_vals)) if len(valid_vals) > 0 else 0.0
+
+    outlier_fraction = 0.0
+    if n >= 4:
+        q1 = np.nanpercentile(X, 25, axis=0)
+        q3 = np.nanpercentile(X, 75, axis=0)
+        iqr = q3 - q1
+        valid_cols = (~np.isnan(iqr)) & (iqr > 1e-12)
+        if np.any(valid_cols):
+            lo = q1[valid_cols] - 1.5 * iqr[valid_cols]
+            hi = q3[valid_cols] + 1.5 * iqr[valid_cols]
+            sub_v = X[:, valid_cols]
+            outlier_fraction = float(np.any((sub_v < lo) | (sub_v > hi), axis=1).mean())
+
+    conflict_score = 0.0
+    if n >= 2 and m >= 2:
+        stds = np.nanstd(X, axis=0)
+        std_valid = (~np.isnan(stds)) & (stds > 1e-12)
+        if int(np.sum(std_valid)) >= 2:
+            sub_c = X[:, std_valid]
+            if not np.isnan(sub_c).any():
+                corr = np.corrcoef(sub_c, rowvar=False)
+                iu = np.triu_indices(corr.shape[0], k=1)
+                vals = corr[iu]
+                neg = vals[np.isfinite(vals) & (vals < 0.0)]
+                if len(neg) > 0:
+                    conflict_score = float(np.mean(-neg))
+
+    missing_fraction = float(np.isnan(X).mean())
+    return PoolPerception(
+        n_candidates=n,
+        attribute_cols=attrs,
+        variance=variance,
+        pairwise_correlation={},
+        conflict_score=conflict_score,
+        outlier_fraction=outlier_fraction,
+        missing_fraction=missing_fraction,
+    )
+
+
+def select_mcdm_strategy(
+    proposed_strategy: str,
+    perception: PoolPerception,
+    outlier_threshold: float = 0.15,
+    conflict_threshold: float = 0.35,
+) -> str:
+    """Route outlier-heavy pools to topsis or skyline_then_topsis unless already robust."""
+    if perception.outlier_fraction >= outlier_threshold:
+        if perception.conflict_score >= conflict_threshold or proposed_strategy == "skyline_then_topsis":
+            return "skyline_then_topsis"
+        return "topsis"
+    return proposed_strategy
 
 
 class CascadeController:
@@ -86,7 +163,8 @@ class CascadeController:
         )
         if val.fallback_triggered:
             return None
-        eff_strat = strategy_override or val.strategy
+        perc = compute_pool_perception(candidate_pool)
+        eff_strat = strategy_override or select_mcdm_strategy(val.strategy, perc)
         ranking = score_pool(candidate_pool, val.weights, eff_strat)
         if (
             tier == "laya"
@@ -94,11 +172,11 @@ class CascadeController:
             and tier1_confidence is not None
             and tier1_confidence >= self.write_back_confidence_threshold
         ):
-            self.semantic_index.add(task_description, val.weights, eff_strat)
+            self.semantic_index.add(task_description, val.weights, strategy_override or val.strategy)
         return CascadeDecision(
             record_id=new_record_id(),
             task_description=task_description,
-            perception=self._empty_perception(candidate_pool),
+            perception=perc,
             weights=val.weights,
             strategy=eff_strat,
             justification=val.justification,
@@ -250,7 +328,8 @@ class CascadeController:
                 tool_menu,
             )
             if not val.fallback_triggered:
-                eff_strat = strategy_override or val.strategy
+                perc = compute_pool_perception(pool)
+                eff_strat = strategy_override or select_mcdm_strategy(val.strategy, perc)
                 t_score0 = time.perf_counter()
                 ranking = score_pool(pool, val.weights, eff_strat)
                 score_elapsed = time.perf_counter() - t_score0
@@ -260,11 +339,11 @@ class CascadeController:
                     and self.write_back_tier1
                     and p1_conf >= self.write_back_confidence_threshold
                 ):
-                    self.semantic_index.add(query, val.weights, eff_strat)
+                    self.semantic_index.add(query, val.weights, strategy_override or val.strategy)
                 return CascadeDecision(
                     record_id=new_record_id(),
                     task_description=query,
-                    perception=self._empty_perception(pool),
+                    perception=perc,
                     weights=val.weights,
                     strategy=eff_strat,
                     justification=val.justification,
@@ -291,7 +370,8 @@ class CascadeController:
                 llm_temperature,
                 strategy_override=strategy_override,
             )
-            eff_strat = strategy_override or pred2.strategy
+            perc = compute_pool_perception(pool)
+            eff_strat = strategy_override or select_mcdm_strategy(pred2.strategy, perc)
             t_score0 = time.perf_counter()
             ranking = score_pool(pool, pred2.weights, eff_strat)
             score_elapsed = time.perf_counter() - t_score0
@@ -302,7 +382,6 @@ class CascadeController:
             in_tok2, out_tok2 = pred2.input_tokens, pred2.output_tokens
             api_calls2 = 1
             rec_id = new_record_id()
-            perc = self._empty_perception(pool)
             just = "cached_tier2"
             raw_txt = None
         else:

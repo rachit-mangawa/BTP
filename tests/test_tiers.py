@@ -524,3 +524,72 @@ def test_exact_hash_index_normalization():
     assert hit.weights == w
     assert idx.query("compute heavy workloads", expected_attributes=["vcpu", "memory_gb"]) is None
     assert idx.query("compute heavy workload", expected_attributes=["vcpu"]) is None
+
+
+def test_paraphrase_seeding_respects_allow_t2_wb(tmp_path):
+    import pandas as pd
+    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+
+    attrs = CLOUD_IAAS_ATTRIBUTE_COLUMNS
+    w = {c: 1.0 / len(attrs) for c in attrs}
+    pool = CandidatePool(pd.DataFrame([{c: 0.5 for c in attrs}], index=["s0"]), attrs)
+    agent = AgentController(
+        MockBackend(fixed_response=json.dumps({"weights": w, "strategy": "weighted_sum", "justification": "llm"})),
+        attrs,
+        tmp_path / "mem.jsonl",
+        reasoning_strategy=DirectWeightReasoner(),
+    )
+    idx = SemanticIndex(tmp_path / "para_idx.db", _FakeEmbedder())
+    cas = CascadeController(
+        agent,
+        idx,
+        _FakeSystem1(confidence=0.1, weights=w),
+        similarity_threshold=0.85,
+        confidence_threshold=0.70,
+        write_back_tier1=True,
+        write_back_confidence_threshold=0.80,
+        allow_tier2_write_back=False,
+    )
+    dec = cas.decide_with_caches("exact seeding query", pool, allow_write_back=True)
+    assert dec.tier == "llm"
+    assert idx.query("exact seeding query", similarity_threshold=0.85) is None
+
+
+def test_compute_pool_perception_and_mcdm_routing(tmp_path):
+    import pandas as pd
+    from cascade_qos.tiers.cascade import compute_pool_perception
+    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+
+    attrs = CLOUD_IAAS_ATTRIBUTE_COLUMNS
+    # 10 tight cluster rows + 3 extreme outlier rows -> outlier_fraction >= 0.15
+    rows = [{c: 0.5 + 0.01 * (i % 3) for c in attrs} for i in range(10)]
+    for j in range(3):
+        rows.append({c: (0.99 if k % 2 == 0 else 0.01) for k, c in enumerate(attrs)})
+    outlier_pool = CandidatePool(pd.DataFrame(rows, index=[f"s{i}" for i in range(len(rows))]), attrs)
+
+    perc = compute_pool_perception(outlier_pool)
+    assert perc.outlier_fraction >= 0.15
+    assert 0.0 <= perc.conflict_score <= 1.0
+
+    w = {c: 1.0 / len(attrs) for c in attrs}
+    agent = AgentController(
+        MockBackend(fixed_response=json.dumps({"weights": w, "strategy": "weighted_sum", "justification": "llm"})),
+        attrs,
+        tmp_path / "mem_route.jsonl",
+        reasoning_strategy=DirectWeightReasoner(),
+    )
+    idx = SemanticIndex(tmp_path / "route_idx.db", _FakeEmbedder())
+    cas = CascadeController(
+        agent,
+        idx,
+        _FakeSystem1(confidence=0.95, weights=w, strategy="weighted_sum"),
+        similarity_threshold=0.85,
+        confidence_threshold=0.70,
+        allow_tier2_write_back=False,
+    )
+    dec = cas.decide_with_caches("general compute workload", outlier_pool, strategy_override=None)
+    assert dec.perception.outlier_fraction >= 0.15
+    assert dec.strategy in {"topsis", "skyline_then_topsis"}
+
+    dec_override = cas.decide_with_caches("general compute workload", outlier_pool, strategy_override="weighted_sum")
+    assert dec_override.strategy == "weighted_sum"

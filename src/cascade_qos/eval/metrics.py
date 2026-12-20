@@ -478,3 +478,41 @@ def brier_score(probs: Sequence[float], targets: Sequence[float]) -> float:
     if len(p) == 0:
         return 0.0
     return float(np.mean((p - y) ** 2))
+
+
+def best_per_pool_oracle_utility(
+    pool: Union["CandidatePool", pd.DataFrame],
+    reference_weights: dict,
+    attribute_cols: Sequence[str],
+) -> float:
+    """Evaluate weighted_sum, topsis, and skyline_then_topsis under one common ground-truth weighted-sum utility."""
+    from cascade_qos.mcdm.dispatch import score_pool
+    from cascade_qos.types import CandidatePool
+
+    cols = list(attribute_cols)
+    if isinstance(pool, CandidatePool):
+        pool_obj = pool
+        df = pool.df
+    else:
+        df = pool
+        pool_obj = CandidatePool(df, cols)
+
+    if len(df) == 0:
+        return 0.0
+
+    w = np.array([float(reference_weights[c]) for c in cols], dtype=float)
+    w_sum = float(w.sum())
+    if w_sum > 0.0 and not np.isclose(w_sum, 1.0, atol=1e-6):
+        w = w / w_sum
+
+    ref_scores = df.loc[:, cols].to_numpy(dtype=float) @ w
+    ref_series = pd.Series(ref_scores, index=df.index)
+
+    best_u = float("-inf")
+    for op in ("weighted_sum", "topsis", "skyline_then_topsis"):
+        op_scores = score_pool(pool_obj, reference_weights, op)
+        top_idx = op_scores.sort_values(ascending=False).index[0]
+        u = float(ref_series.loc[top_idx])
+        if u > best_u:
+            best_u = u
+    return best_u
