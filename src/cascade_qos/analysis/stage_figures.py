@@ -1005,7 +1005,7 @@ def plot_paper_fig2a_pareto_cost_accuracy(
     dpi: int = 300,
 ) -> List[Path]:
     _apply_paper_style()
-    fig, ax = plt.subplots(figsize=(3.45, 2.75), layout="constrained")
+    fig, ax = plt.subplots(figsize=(3.8, 3.0))
     pts, (t2_cost, t2_hard, _, _) = _pareto_points(core4, s4_df)
 
     xlim = (0.0007, 1.0)
@@ -1052,7 +1052,7 @@ def plot_paper_fig2a_pareto_cost_accuracy(
     _place_margin_labels(ax, y_items, axis="y", min_sep=0.09, lim=ylim, is_log=False)
 
     handles, labels = ax.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="outside upper center", ncol=3, frameon=False, fontsize=6.6)
+    ax.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=3, frameon=False, fontsize=6.6)
     return _save_fig(fig, out_dir / "fig2a_pareto_cost_accuracy", dpi=dpi)
 
 
@@ -1063,7 +1063,7 @@ def plot_paper_fig2b_pareto_latency_regret(
     dpi: int = 300,
 ) -> List[Path]:
     _apply_paper_style()
-    fig, ax = plt.subplots(figsize=(3.45, 2.75), layout="constrained")
+    fig, ax = plt.subplots(figsize=(3.8, 3.0))
     pts, (_, _, t2_lat, t2_reg) = _pareto_points(core4, s4_df)
 
     xlim = (6.0, 1600.0)
@@ -1112,7 +1112,7 @@ def plot_paper_fig2b_pareto_latency_regret(
     _place_margin_labels(ax, y_items, axis="y", min_sep=0.09, lim=ylim, is_log=False)
 
     handles, labels = ax.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="outside upper center", ncol=3, frameon=False, fontsize=6.6)
+    ax.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=3, frameon=False, fontsize=6.6)
     return _save_fig(fig, out_dir / "fig2b_pareto_latency_regret", dpi=dpi)
 
 
