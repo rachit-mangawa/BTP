@@ -593,3 +593,119 @@ def test_compute_pool_perception_and_mcdm_routing(tmp_path):
 
     dec_override = cas.decide_with_caches("general compute workload", outlier_pool, strategy_override="weighted_sum")
     assert dec_override.strategy == "weighted_sum"
+
+
+def test_supervised_regressor_outputs_simplex_weights():
+    from cascade_qos.tiers.tier1_supervised import SupervisedWeightRegressor
+    from cascade_qos.tiers.validation import DEFAULT_TOOL_MENU
+    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+
+    for mtype in ("ridge", "mlp"):
+        reg = SupervisedWeightRegressor(
+            embedder=_FakeEmbedder(dim=16),
+            model_type=mtype,
+        )
+        weights, conf = reg.predict("High-vCPU compute cluster for C++ compilation")
+        assert set(weights.keys()) == set(CLOUD_IAAS_ATTRIBUTE_COLUMNS)
+        assert all(v >= 0.0 for v in weights.values())
+        assert sum(weights.values()) == pytest.approx(1.0, abs=1e-6)
+        assert 0.0 <= conf <= 1.0
+
+        prop = reg.predict_intent(
+            "High-vCPU compute cluster for C++ compilation",
+            CLOUD_IAAS_ATTRIBUTE_COLUMNS,
+            DEFAULT_TOOL_MENU,
+        )
+        assert set(prop.weights.keys()) == set(CLOUD_IAAS_ATTRIBUTE_COLUMNS)
+        assert sum(prop.weights.values()) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_non_decoupled_llm_cascade_validation_and_escalation():
+    import pandas as pd
+    from cascade_qos.tiers.tier1_supervised import NonDecoupledLLMCascade
+    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+
+    attrs = CLOUD_IAAS_ATTRIBUTE_COLUMNS
+    w = {c: 1.0 / len(attrs) for c in attrs}
+    pool = CandidatePool(pd.DataFrame([{c: 0.5 for c in attrs}], index=["s0"]), attrs)
+
+    class _CountingMockBackend:
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.calls = 0
+
+        def complete(self, system_prompt, user_prompt, json_schema=None):
+            idx = min(self.calls, len(self.responses) - 1)
+            self.calls += 1
+            return self.responses[idx], {"prompt_tokens": 100, "completion_tokens": 40}
+
+    # 1. High-confidence valid small -> no escalation
+    small_hi = _CountingMockBackend([
+        json.dumps({"weights": w, "strategy": "weighted_sum", "justification": "ok", "confidence": 0.90})
+    ])
+    large_unused = _CountingMockBackend([
+        json.dumps({"weights": w, "strategy": "weighted_sum", "justification": "large", "confidence": 0.95})
+    ])
+    casc_hi = NonDecoupledLLMCascade(
+        small_backend=small_hi,
+        large_backend=large_unused,
+        attribute_cols=attrs,
+        confidence_threshold=0.70,
+        max_parse_retries=1,
+    )
+    res_hi = casc_hi.decide("balanced workload", pool, strategy_override="weighted_sum")
+    assert not res_hi.escalated
+    assert res_hi.tier == "small_llm"
+    assert not res_hi.fallback_triggered
+    assert small_hi.calls == 1
+    assert large_unused.calls == 0
+    assert res_hi.latency_seconds >= 0.0
+    assert sum(res_hi.weights.values()) == pytest.approx(1.0, abs=1e-6)
+
+    # 2. Low-confidence valid small -> escalates to large
+    small_lo = _CountingMockBackend([
+        json.dumps({"weights": w, "strategy": "weighted_sum", "justification": "unsure", "confidence": 0.40})
+    ])
+    large_ok = _CountingMockBackend([
+        json.dumps({"weights": w, "strategy": "weighted_sum", "justification": "large_ok", "confidence": 0.95})
+    ])
+    casc_lo = NonDecoupledLLMCascade(
+        small_backend=small_lo,
+        large_backend=large_ok,
+        attribute_cols=attrs,
+        confidence_threshold=0.70,
+        max_parse_retries=1,
+    )
+    res_lo = casc_lo.decide("hard workload", pool, strategy_override="weighted_sum")
+    assert res_lo.escalated
+    assert res_lo.tier == "large_llm"
+    assert not res_lo.fallback_triggered
+    assert small_lo.calls == 1
+    assert large_ok.calls == 1
+
+    # 3. Invalid/degenerate small across retries -> escalates to large; if large also invalid -> fallback
+    degen_w = {c: (0.99 if c == "vcpu" else 0.01 / (len(attrs) - 1)) for c in attrs}
+    small_bad = _CountingMockBackend([
+        "not json",
+        json.dumps({"weights": degen_w, "strategy": "weighted_sum", "justification": "degen", "confidence": 0.95}),
+    ])
+    large_bad = _CountingMockBackend([
+        json.dumps({"weights": {"unknown_col": 1.0}, "strategy": "weighted_sum", "justification": "bad"}),
+        json.dumps({"weights": degen_w, "strategy": "weighted_sum", "justification": "degen"}),
+    ])
+    casc_fb = NonDecoupledLLMCascade(
+        small_backend=small_bad,
+        large_backend=large_bad,
+        attribute_cols=attrs,
+        confidence_threshold=0.70,
+        max_parse_retries=1,
+    )
+    res_fb = casc_fb.decide("compute heavy workload", pool, strategy_override="weighted_sum")
+    assert res_fb.escalated
+    assert res_fb.tier == "large_llm"
+    assert res_fb.fallback_triggered
+    assert small_bad.calls == 2  # 1 + max_parse_retries=1
+    assert large_bad.calls == 2  # 1 + max_parse_retries=1
+    assert set(res_fb.weights.keys()) == set(attrs)
+    assert sum(res_fb.weights.values()) == pytest.approx(1.0, abs=1e-6)
+

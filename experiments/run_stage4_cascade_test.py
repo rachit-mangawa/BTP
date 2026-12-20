@@ -6,20 +6,27 @@ import json
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
+from scipy.stats import wilcoxon
 from tabulate import tabulate
 
 from _dry_run import DryRunEmbedder, DryRunSystem1
+from cascade_qos.analysis.stage_figures import export_no_query_untouched_table
 from cascade_qos.config import load_config
 from cascade_qos.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
-from cascade_qos.data.tasks import CLOUD_IAAS_TASK_PROFILE_BY_KEY, CLOUD_IAAS_TASKS
+from cascade_qos.data.tasks import CLOUD_IAAS_SPLITS, CLOUD_IAAS_TASK_PROFILE_BY_KEY
 from cascade_qos.eval.metrics import (
+    DEFAULT_LOCKED_NADIR,
     binary_expected_calibration_error,
     brier_score,
+    cliffs_delta,
+    compute_regret_vector,
+    holm_bonferroni,
     ndcg_at_k,
+    pareto_hypervolume,
     regret,
     warm_t0_hit_rate,
     weight_cosine_similarity,
@@ -32,6 +39,7 @@ from cascade_qos.tiers.tier0_index import ExactHashIndex, SemanticIndex, Sentenc
 from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
 from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
 from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES, LocalEmbeddingTier1
+from cascade_qos.tiers.tier1_supervised import NonDecoupledLLMCascade, SupervisedWeightRegressor
 from cascade_qos.tiers.tier2_llm import (
     AgentController,
     DirectWeightReasoner,
@@ -40,7 +48,6 @@ from cascade_qos.tiers.tier2_llm import (
     build_backend_from_config,
 )
 from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
-from run_stage3_indexer_decision import CLOUD_IAAS_PARAPHRASES
 
 
 def _t2_cost_usd(in_tok: int, out_tok: int, cfg_pricing: Any, model_name: str) -> float:
@@ -50,16 +57,38 @@ def _t2_cost_usd(in_tok: int, out_tok: int, cfg_pricing: Any, model_name: str) -
     return (in_tok / 1e6) * in_rate + (out_tok / 1e6) * out_rate
 
 
+def _is_valid_simplex(weights: Dict[str, float], attrs: Tuple[str, ...]) -> bool:
+    if set(weights.keys()) != set(attrs):
+        return False
+    vals = list(weights.values())
+    return all(np.isfinite(v) and v >= 0.0 for v in vals) and abs(sum(vals) - 1.0) < 1e-5
+
+
+def _safe_wilcoxon_p(x: np.ndarray, y: np.ndarray) -> float:
+    diff = x - y
+    if len(diff) < 2 or np.all(np.abs(diff) < 1e-12):
+        return 1.0
+    try:
+        res = wilcoxon(x, y, zero_method="wilcox", alternative="two-sided")
+        p = float(res.pvalue)
+        return 1.0 if np.isnan(p) else p
+    except ValueError:
+        return 1.0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Stage 4 Held-Out Test Evaluation (last 20 pools).")
+    parser = argparse.ArgumentParser(description="Stage 4 Held-Out Test Evaluation (CLOUD_IAAS_SPLITS['test']).")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--n-pools", type=int, default=None)
+    parser.add_argument("--n-stream-seeds", type=int, default=5)
     parser.add_argument("--runs-dir", type=str, default=None)
+    parser.add_argument("--tables-dir", type=str, default="results/tables/paper")
     parser.add_argument("--locked-params", default="results/runs/stage4_locked_params.json")
     parser.add_argument("--t1-cache", default="results/cache/tier1_decision_cache.jsonl")
     parser.add_argument("--t2-cache", default="results/cache/tier2_llm_cache.jsonl")
     parser.add_argument("--local-margin-threshold", type=float, default=0.12)
+    parser.add_argument("--small-model", type=str, default=None)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -68,11 +97,13 @@ def main() -> int:
     tau_t1 = float(locked["tau_t1_star"])
     tau_write = float(locked.get("tau_write_star", cfg.cascade.write_back_confidence_threshold))
     tau_margin = float(locked.get("tau_margin_star", args.local_margin_threshold))
+    tau_cost_matched = float(locked.get("tau_t1_cost_matched", min(0.95, tau_t1 + 0.10)))
     allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
 
     base_seed = cfg.cloud_iaas.seed
     pool_size = cfg.cloud_iaas.pool_size
     n_pools = args.n_pools if args.n_pools is not None else (2 if args.dry_run else 20)
+    n_stream_seeds = max(1, int(args.n_stream_seeds))
 
     norm_df, is_synth = load_cloud_iaas_normalized(cfg.paths.data_dir)
     if is_synth:
@@ -83,13 +114,14 @@ def main() -> int:
     ]
 
     archetypes = cfg.cloud_iaas.cloud_iaas_archetypes or DEFAULT_CLOUD_IAAS_ARCHETYPES
-    attrs = CLOUD_IAAS_ATTRIBUTE_COLUMNS
+    attrs = tuple(CLOUD_IAAS_ATTRIBUTE_COLUMNS)
     tool_menu = tuple(cfg.agent.tool_menu)
     s_hash = schema_hash(archetypes, attrs)
     seen_archetypes = {k: v for k, v in archetypes.items() if k in CLOUD_IAAS_TASK_PROFILE_BY_KEY}
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
+        all_test_tasks = CLOUD_IAAS_SPLITS["test"]
         if args.dry_run:
             embedder: Any = DryRunEmbedder()
             t1_cloud: Any = DryRunSystem1(confidence=0.75)
@@ -99,9 +131,16 @@ def main() -> int:
             t2_backend: Any = MockBackend(
                 fixed_response=json.dumps({"weights": w_eq, "strategy": "weighted_sum", "justification": "dry_run"})
             )
+            small_backend: Any = MockBackend(
+                fixed_response=json.dumps(
+                    {"weights": w_eq, "strategy": "weighted_sum", "justification": "dry_run_small", "confidence": 0.65}
+                )
+            )
             t1_cache = Tier1DecisionCache(tmp_dir / "t1_cache.jsonl")
             t2_cache = Tier2LLMCache(tmp_dir / "t2_cache.jsonl")
-            tasks_list = CLOUD_IAAS_TASKS[:3]
+            in_dist_sample = [t for t in all_test_tasks if not t.is_ood][:2]
+            ood_sample = [t for t in all_test_tasks if t.is_ood][:2]
+            tasks_list = in_dist_sample + ood_sample
         else:
             embedder = SentenceTransformerEmbedder(cfg.cascade.embedder_model)
             embedder.warmup()
@@ -119,8 +158,12 @@ def main() -> int:
             )
             t1_cache = Tier1DecisionCache(args.t1_cache)
             t2_backend = build_backend_from_config(cfg.llm, rate_limit=cfg.rate_limit)
+            small_cfg = cfg.llm
+            if args.small_model:
+                small_cfg = cfg.llm.model_copy(update={"model": args.small_model})
+            small_backend = build_backend_from_config(small_cfg, rate_limit=cfg.rate_limit)
             t2_cache = Tier2LLMCache(args.t2_cache)
-            tasks_list = CLOUD_IAAS_TASKS
+            tasks_list = all_test_tasks
 
         t1_local = LocalEmbeddingTier1(
             embedder=embedder,
@@ -130,6 +173,14 @@ def main() -> int:
         )
         t1_local.warmup()
 
+        t1_supervised = SupervisedWeightRegressor(
+            embedder=embedder,
+            train_tasks=CLOUD_IAAS_SPLITS["train"],
+            attribute_cols=attrs,
+            model_type="ridge",
+        )
+        t1_supervised.warmup()
+
         t2_ctrl = AgentController(
             backend=t2_backend,
             attribute_cols=attrs,
@@ -138,15 +189,32 @@ def main() -> int:
             k_memory=cfg.agent.k_memory,
             reasoning_strategy=DirectWeightReasoner(archetypes=seen_archetypes),
         )
+        t2_direct_ctrl = AgentController(
+            backend=t2_backend,
+            attribute_cols=attrs,
+            memory_path=tmp_dir / "memory_direct.jsonl",
+            tool_menu=tool_menu,
+            k_memory=cfg.agent.k_memory,
+            reasoning_strategy=DirectWeightReasoner(archetypes=None),
+        )
+        non_decoupled = NonDecoupledLLMCascade(
+            small_backend=small_backend,
+            large_backend=t2_backend,
+            attribute_cols=attrs,
+            tool_menu=tool_menu,
+            confidence_threshold=tau_t1,
+            max_parse_retries=1,
+        )
         t1_unit_cost = cfg.pricing.tier1_per_1k_calls_usd / 1000.0
+        small_model_name = args.small_model or cfg.llm.model
 
         score_pool(test_pools[0], {c: 1.0 / len(attrs) for c in attrs}, "weighted_sum")
 
-        warm_queries = []
+        base_queries: List[Tuple[str, str, Any]] = []
         for task in tasks_list:
-            warm_queries.append(("exact", task.description, task))
-            for p_text in CLOUD_IAAS_PARAPHRASES[task.task_key]:
-                warm_queries.append(("paraphrased", p_text, task))
+            base_queries.append(("exact", task.description, task))
+            for p_text in task.paraphrases:
+                base_queries.append(("paraphrased", p_text, task))
 
         rows: List[Dict[str, Any]] = []
 
@@ -157,6 +225,7 @@ def main() -> int:
             task: Any,
             pool: CandidatePool,
             pool_seed: int,
+            stream_seed: int,
             weights: Dict[str, float],
             tier_used: str,
             lat_ms: float,
@@ -175,8 +244,11 @@ def main() -> int:
                     "pass_kind": pass_kind,
                     "query_kind": q_kind,
                     "difficulty": task.tier,
+                    "is_ood": bool(task.is_ood),
+                    "family_id": str(task.family_id or task.task_key),
                     "task_key": task.task_key,
                     "pool_seed": pool_seed,
+                    "stream_seed": stream_seed,
                     "tier_used": tier_used,
                     "regret": reg,
                     "top1_hit": int(reg <= 1e-9),
@@ -189,6 +261,7 @@ def main() -> int:
                     "total_cost_usd": c_t1 + c_t2,
                     "write_back_poison": int(tier_used == "index" and reg > 0.01),
                     "fallback_triggered": int(fallback_triggered),
+                    "valid_weights": bool(_is_valid_simplex(weights, attrs)),
                     "is_synthetic_data": False,
                 }
             )
@@ -200,6 +273,7 @@ def main() -> int:
             task: Any,
             pool: CandidatePool,
             pool_seed: int,
+            stream_seed: int,
             dec: Any,
             has_t1_cost: bool,
         ) -> None:
@@ -216,6 +290,7 @@ def main() -> int:
                 task,
                 pool,
                 pool_seed,
+                stream_seed,
                 dec.weights,
                 dec.tier,
                 dec.latency_seconds * 1000.0,
@@ -224,111 +299,78 @@ def main() -> int:
                 dec.fallback_triggered,
             )
 
-        idx_cloud = SemanticIndex(tmp_dir / "cloud_warm.db", embedder)
-        idx_exact = ExactHashIndex()
-        idx_margin = SemanticIndex(tmp_dir / "margin_warm.db", embedder)
-        idx_local = SemanticIndex(tmp_dir / "local_warm.db", embedder)
+        for s_idx in range(n_stream_seeds):
+            stream_seed = base_seed + 1000 + s_idx
+            rng = np.random.default_rng(stream_seed)
+            order = rng.permutation(len(base_queries))
+            shuffled_stream = [base_queries[int(i)] for i in order]
 
-        ctrl_cloud = CascadeController(
-            agent_controller=t2_ctrl,
-            semantic_index=idx_cloud,
-            system1_model=t1_cloud,
-            similarity_threshold=tau_t0,
-            confidence_threshold=tau_t1,
-            write_back_tier1=True,
-            write_back_confidence_threshold=tau_write,
-            allow_tier2_write_back=allow_t2_wb,
-        )
-        ctrl_exact = CascadeController(
-            agent_controller=t2_ctrl,
-            semantic_index=idx_exact,
-            system1_model=t1_cloud,
-            similarity_threshold=tau_t0,
-            confidence_threshold=tau_t1,
-            write_back_tier1=True,
-            write_back_confidence_threshold=tau_write,
-            allow_tier2_write_back=allow_t2_wb,
-        )
-        ctrl_local = CascadeController(
-            agent_controller=t2_ctrl,
-            semantic_index=idx_local,
-            system1_model=t1_local,
-            similarity_threshold=tau_t0,
-            confidence_threshold=args.local_margin_threshold,
-            write_back_tier1=True,
-            write_back_confidence_threshold=args.local_margin_threshold,
-            allow_tier2_write_back=allow_t2_wb,
-        )
-        ctrl_margin = CascadeController(
-            agent_controller=t2_ctrl,
-            semantic_index=idx_margin,
-            system1_model=t1_local,
-            similarity_threshold=tau_t0,
-            confidence_threshold=tau_margin,
-            write_back_tier1=True,
-            write_back_confidence_threshold=tau_margin,
-            allow_tier2_write_back=allow_t2_wb,
-        )
+            idx_cloud = SemanticIndex(tmp_dir / f"cloud_{stream_seed}.db", embedder)
+            idx_exact = ExactHashIndex()
+            idx_margin = SemanticIndex(tmp_dir / f"margin_{stream_seed}.db", embedder)
+            idx_local = SemanticIndex(tmp_dir / f"local_{stream_seed}.db", embedder)
+            idx_cost_matched = SemanticIndex(tmp_dir / f"cm_{stream_seed}.db", embedder)
 
-        # Cold Pass (pools x tasks; index is empty so cold=True, only p_idx==0 writes back for warm pass)
-        for p_idx, pool in enumerate(test_pools):
-            pool_seed = base_seed + 10 + p_idx
-            for task in tasks_list:
-                # 1. agent_full_t2
-                p2 = t2_cache.predict(
-                    t2_ctrl, task.description, pool, cfg.llm.provider, cfg.llm.model,
-                    "DirectWeightReasoner", s_hash, cfg.llm.temperature, strategy_override="weighted_sum",
-                )
-                c2 = _t2_cost_usd(p2.input_tokens, p2.output_tokens, cfg.pricing, cfg.llm.model)
-                t_s = time.perf_counter()
-                score_pool(pool, p2.weights, "weighted_sum")
-                s_ms = (time.perf_counter() - t_s) * 1000.0
-                _record("agent_full_t2", "cold", "exact", task, pool, pool_seed, p2.weights, "llm", p2.latency_ms + s_ms, 0.0, c2, p2.fallback_triggered)
+            ctrl_cloud = CascadeController(
+                agent_controller=t2_ctrl,
+                semantic_index=idx_cloud,
+                system1_model=t1_cloud,
+                similarity_threshold=tau_t0,
+                confidence_threshold=tau_t1,
+                write_back_tier1=True,
+                write_back_confidence_threshold=tau_write,
+                allow_tier2_write_back=allow_t2_wb,
+            )
+            ctrl_exact = CascadeController(
+                agent_controller=t2_ctrl,
+                semantic_index=idx_exact,
+                system1_model=t1_cloud,
+                similarity_threshold=tau_t0,
+                confidence_threshold=tau_t1,
+                write_back_tier1=True,
+                write_back_confidence_threshold=tau_write,
+                allow_tier2_write_back=allow_t2_wb,
+            )
+            ctrl_local = CascadeController(
+                agent_controller=t2_ctrl,
+                semantic_index=idx_local,
+                system1_model=t1_local,
+                similarity_threshold=tau_t0,
+                confidence_threshold=args.local_margin_threshold,
+                write_back_tier1=True,
+                write_back_confidence_threshold=args.local_margin_threshold,
+                allow_tier2_write_back=allow_t2_wb,
+            )
+            ctrl_margin = CascadeController(
+                agent_controller=t2_ctrl,
+                semantic_index=idx_margin,
+                system1_model=t1_local,
+                similarity_threshold=tau_t0,
+                confidence_threshold=tau_margin,
+                write_back_tier1=True,
+                write_back_confidence_threshold=tau_margin,
+                allow_tier2_write_back=allow_t2_wb,
+            )
+            ctrl_cost_matched = CascadeController(
+                agent_controller=t2_ctrl,
+                semantic_index=idx_cost_matched,
+                system1_model=t1_cloud,
+                similarity_threshold=tau_t0,
+                confidence_threshold=tau_cost_matched,
+                write_back_tier1=True,
+                write_back_confidence_threshold=tau_write,
+                allow_tier2_write_back=allow_t2_wb,
+            )
 
-                # Cold pass: pass semantic_index=None for p_idx > 0? No, index only gets populated at p_idx == 0 if we
-                # keep a separate cold_ctrl or pass allow_write_back=(p_idx == 0) after warm? Wait: if p_idx == 0 writes
-                # to idx_cloud, then p_idx == 1 would hit idx_cloud! So for true cold pass, we run with empty index
-                # on p_idx > 0 by temporarily detaching or using a separate cold pass, OR only write back on p_idx == 0
-                # after the cold pass! Wait: let's keep exact parity with original: in original, p_idx == 0 populated
-                # idx_cloud ONLY for the warm pass (cold pass never queried idx_cloud!).
-                # So in cold pass, we call decide_with_caches on a controller with semantic_index=None (no T0 lookup),
-                # and for p_idx == 0 we let ctrl_cloud/etc. populate their T0 index, OR we temporarily set
-                # ctrl.semantic_index during warm pass! Even cleaner: during cold pass, if p_idx == 0 we populate
-                # idx_* via a helper or run ctrl_* with semantic_index=None and add to idx_* if p_idx == 0,
-                # OR use `cold_ctrl` with `semantic_index=None`? No, if `CascadeController` handles write-back,
-                # we can pass `cold_ctrl`? No, `idx_*` is populated by `CascadeController` itself!
-                # Actually, in `test_pools`, `p_idx == 0` has no prior entries in `idx_*`, and if we populate `idx_*`
-                # at `p_idx == len(test_pools) - 1` (the last cold pool!) instead of `p_idx == 0`, then `p_idx = 0..18`
-                # are ALL genuinely cold (empty `idx_*`) AND `p_idx == 19` writes back the exact same 24 tasks into `idx_*`
-                # for the warm pass! That's completely equivalent since `t1_cache` and `t2_cache` are query-only (pool-independent)!
-                wb_cold = p_idx == (len(test_pools) - 1)
-                for m_name, ctrl_m, t1_c, t1_lbl, has_t1_c in (
-                    ("cascade_full_t0_t1_t2", ctrl_cloud, t1_cache, "decision", True),
-                    ("exact_hash_t0_t1_t2", ctrl_exact, t1_cache, "decision", True),
-                    ("cascade_local_t1_t2", ctrl_local, None, "local_embed", False),
-                    ("margin_router_t0_t2", ctrl_margin, None, "local_embed", False),
-                ):
-                    dec = ctrl_m.decide_with_caches(
-                        task.description,
-                        pool,
-                        t1_cache=t1_c,
-                        t2_cache=t2_cache,
-                        strategy_override="weighted_sum",
-                        schema_hash_str=s_hash,
-                        llm_provider=cfg.llm.provider,
-                        llm_model=cfg.llm.model,
-                        reasoner_mode="DirectWeightReasoner",
-                        llm_temperature=cfg.llm.temperature,
-                        tier1_label=t1_lbl,
-                        allow_write_back=wb_cold,
-                    )
-                    _record_cascade_dec(m_name, "cold", "exact", task, pool, pool_seed, dec, has_t1_c)
+            seen_tasks: set[str] = set()
+            pool = test_pools[s_idx % len(test_pools)]
+            pool_seed = base_seed + 10 + (s_idx % len(test_pools))
 
-        # Warm Pass (pools x queries)
-        for p_idx, pool in enumerate(test_pools):
-            pool_seed = base_seed + 10 + p_idx
-            for q_kind, q_text, task in warm_queries:
-                # 1. agent_full_t2
+            for q_kind, q_text, task in shuffled_stream:
+                pass_kind = "warm" if task.task_key in seen_tasks else "cold"
+                seen_tasks.add(task.task_key)
+
+                # 1. agent_full_t2 (convex archetype blending)
                 p2 = t2_cache.predict(
                     t2_ctrl, q_text, pool, cfg.llm.provider, cfg.llm.model,
                     "DirectWeightReasoner", s_hash, cfg.llm.temperature, strategy_override="weighted_sum",
@@ -337,13 +379,37 @@ def main() -> int:
                 t_s = time.perf_counter()
                 score_pool(pool, p2.weights, "weighted_sum")
                 s_ms = (time.perf_counter() - t_s) * 1000.0
-                _record("agent_full_t2", "warm", q_kind, task, pool, pool_seed, p2.weights, "llm", p2.latency_ms + s_ms, 0.0, c2, p2.fallback_triggered)
+                _record("agent_full_t2", pass_kind, q_kind, task, pool, pool_seed, stream_seed, p2.weights, "llm", p2.latency_ms + s_ms, 0.0, c2, p2.fallback_triggered)
 
+                # 2. Direct-regression OOD ablation (no archetypes)
+                p2_dir = t2_cache.predict(
+                    t2_direct_ctrl, q_text, pool, cfg.llm.provider, cfg.llm.model,
+                    "DirectWeightReasoner_NoArchetypes", s_hash, cfg.llm.temperature, strategy_override="weighted_sum",
+                )
+                c2_dir = _t2_cost_usd(p2_dir.input_tokens, p2_dir.output_tokens, cfg.pricing, cfg.llm.model)
+                _record("direct_weight_ood_ablation", pass_kind, q_kind, task, pool, pool_seed, stream_seed, p2_dir.weights, "llm", p2_dir.latency_ms, 0.0, c2_dir, p2_dir.fallback_triggered)
+
+                # 3. SupervisedWeightRegressor (Ridge on Train embeddings)
+                t_sup = time.perf_counter()
+                w_sup, _ = t1_supervised.predict(q_text)
+                sup_ms = (time.perf_counter() - t_sup) * 1000.0
+                _record("supervised_ridge_t1", pass_kind, q_kind, task, pool, pool_seed, stream_seed, w_sup, "tier1_supervised", sup_ms, 0.0, 0.0, False)
+
+                # 4. NonDecoupledLLMCascade (small -> large LLM)
+                nd_res = non_decoupled.decide(q_text, pool, strategy_override="weighted_sum")
+                c_nd = (
+                    _t2_cost_usd(nd_res.small_prompt_tokens, nd_res.small_completion_tokens, cfg.pricing, small_model_name)
+                    + _t2_cost_usd(nd_res.large_prompt_tokens, nd_res.large_completion_tokens, cfg.pricing, cfg.llm.model)
+                )
+                _record("non_decoupled_llm_cascade", pass_kind, q_kind, task, pool, pool_seed, stream_seed, nd_res.weights, nd_res.tier, nd_res.latency_seconds * 1000.0, 0.0, c_nd, nd_res.fallback_triggered)
+
+                # 5. Cascade variants
                 for m_name, ctrl_m, t1_c, t1_lbl, has_t1_c in (
                     ("cascade_full_t0_t1_t2", ctrl_cloud, t1_cache, "decision", True),
                     ("exact_hash_t0_t1_t2", ctrl_exact, t1_cache, "decision", True),
                     ("cascade_local_t1_t2", ctrl_local, None, "local_embed", False),
                     ("margin_router_t0_t2", ctrl_margin, None, "local_embed", False),
+                    ("cascade_cost_matched_tau", ctrl_cost_matched, t1_cache, "decision", True),
                 ):
                     dec = ctrl_m.decide_with_caches(
                         q_text,
@@ -359,7 +425,7 @@ def main() -> int:
                         tier1_label=t1_lbl,
                         allow_write_back=True,
                     )
-                    _record_cascade_dec(m_name, "warm", q_kind, task, pool, pool_seed, dec, has_t1_c)
+                    _record_cascade_dec(m_name, pass_kind, q_kind, task, pool, pool_seed, stream_seed, dec, has_t1_c)
 
         runs_dir = Path(args.runs_dir) if args.runs_dir else Path(cfg.paths.runs_dir)
         runs_dir.mkdir(parents=True, exist_ok=True)
@@ -367,96 +433,76 @@ def main() -> int:
         df = pd.DataFrame(rows)
         df.to_csv(out_path, index=False)
 
-        methods = ("agent_full_t2", "cascade_full_t0_t1_t2", "exact_hash_t0_t1_t2", "margin_router_t0_t2", "cascade_local_t1_t2")
-        print(f"\n=== Stage 4 Test Split ({n_pools} pools, tau_T0*={tau_t0}, tau_T1*={tau_t1}, tau_write*={tau_write}, tau_margin*={tau_margin}) ===")
-        diff_rows = []
-        for method in methods:
-            for diff in ("easy", "medium", "hard"):
-                sub = df[(df["method"] == method) & (df["difficulty"] == diff)]
-                if len(sub) == 0:
-                    continue
-                diff_rows.append([
-                    method, diff, len(sub),
-                    f"{sub['regret'].mean():.4f}", f"{sub['top1_hit'].mean():.4f}",
-                    f"{sub['w_mae'].mean():.4f}", f"{sub['latency_ms'].median():.1f}",
-                    f"${sub['total_cost_usd'].mean() * 1000.0:.4f}",
-                ])
-        print(tabulate(diff_rows, headers=["method", "difficulty", "n", "regret", "top1_hit", "w_mae", "lat_p50_ms", "cost_per_1k"], tablefmt="github"))
-
+        methods = (
+            "agent_full_t2",
+            "direct_weight_ood_ablation",
+            "supervised_ridge_t1",
+            "non_decoupled_llm_cascade",
+            "cascade_full_t0_t1_t2",
+            "cascade_cost_matched_tau",
+            "exact_hash_t0_t1_t2",
+            "margin_router_t0_t2",
+            "cascade_local_t1_t2",
+        )
+        print(f"\n=== Stage 4 Test Split ({n_stream_seeds} stream seeds, tau_T0*={tau_t0}, tau_T1*={tau_t1}, tau_cm={tau_cost_matched}) ===")
         pw_rows = []
+        hv_summary: Dict[str, float] = {}
+        regret_vec_summary: Dict[str, Dict[str, float]] = {}
         for method in methods:
             method_df = df[df["method"] == method]
+            pts = np.array([[
+                float(method_df["regret"].mean()),
+                float(method_df["total_cost_usd"].mean() * 1000.0),
+                float(method_df["latency_ms"].median()),
+            ]])
+            hv_summary[method] = pareto_hypervolume(pts, nadir=DEFAULT_LOCKED_NADIR)
+            regret_vec_summary[method] = compute_regret_vector(
+                quality_regret=float(method_df["regret"].mean()),
+                cost_usd_per_1k=float(method_df["total_cost_usd"].mean() * 1000.0),
+                oracle_cost_usd_per_1k=0.0,
+                latency_ms=float(method_df["latency_ms"].median()),
+                sla_latency_ms=DEFAULT_LOCKED_NADIR[2],
+                escalation_regret=float((method_df["tier_used"].isin(["llm", "large_llm"])).mean()),
+                cache_poison_regret=float(method_df["write_back_poison"].mean()),
+            )
             for pk in ("cold", "warm"):
                 sub = method_df[method_df["pass_kind"] == pk]
+                if len(sub) == 0:
+                    continue
                 hits = sub[sub["tier_used"] == "index"]
                 poison = float(hits["write_back_poison"].mean() * 100.0) if len(hits) else 0.0
-                t0_hit_pct = (
-                    warm_t0_hit_rate(method_df["tier_used"].tolist(), method_df["pass_kind"].tolist(), warm_label="warm")
-                    * 100.0
-                    if pk == "warm"
-                    else float((sub["tier_used"] == "index").mean() * 100.0)
-                )
+                t0_hit_pct = float((sub["tier_used"] == "index").mean() * 100.0)
                 pw_rows.append([
                     method, pk, len(sub),
                     f"{t0_hit_pct:.1f}%",
-                    f"{(sub['tier_used'] == 'llm').mean() * 100.0:.1f}%",
+                    f"{(sub['tier_used'].isin(['llm', 'large_llm'])).mean() * 100.0:.1f}%",
                     f"{sub['latency_ms'].median():.1f}",
                     f"${sub['total_cost_usd'].mean() * 1000.0:.4f}",
                     f"{sub['regret'].mean():.4f}",
                     f"{poison:.2f}%",
                 ])
-        print("\n=== Stage 4 Test Split: Cold vs Warm ===")
         print(tabulate(pw_rows, headers=["method", "pass", "n", "t0_hit%", "t2_esc%", "lat_p50_ms", "cost_per_1k", "regret", "poison%"], tablefmt="github"))
-        print(f"\nSaved: {out_path} (synthetic_rows={int(df['is_synthetic_data'].sum())})")
 
-        iso_x = np.asarray(locked.get("iso_x_thresholds", []), dtype=float)
-        iso_y = np.asarray(locked.get("iso_y_thresholds", []), dtype=float)
-        if len(iso_x) >= 2 and len(iso_x) == len(iso_y):
-            test_confs: List[float] = []
-            test_errs: List[float] = []
-            for pool in test_pools:
-                for _, q_text, task in warm_queries:
-                    p1_cal = t1_cache.predict(t1_cloud, q_text, attrs, tool_menu, s_hash)
-                    sc_cal = score_pool(pool, p1_cal.weights, "weighted_sum")
-                    reg_cal = regret(pool.df, sc_cal, task.weights, attrs)
-                    test_confs.append(float(p1_cal.confidence))
-                    test_errs.append(1.0 if reg_cal > 1e-9 else 0.0)
-            confs_arr = np.asarray(test_confs, dtype=float)
-            errs_arr = np.asarray(test_errs, dtype=float)
-            p_err_pre = np.clip(1.0 - confs_arr, 0.0, 1.0)
-            p_err_post = np.clip(np.interp(confs_arr, iso_x, iso_y), 0.0, 1.0)
-
-            def _rel_bins(p_err: np.ndarray, errs: np.ndarray, n_bins: int = 10) -> List[Dict[str, float]]:
-                p_acc = 1.0 - p_err
-                y_acc = 1.0 - errs
-                edges = np.linspace(0.0, 1.0, n_bins + 1)
-                bins_out: List[Dict[str, float]] = []
-                for idx in range(n_bins):
-                    lo, hi = edges[idx], edges[idx + 1]
-                    mask = (p_acc >= lo) & (p_acc <= hi) if idx == n_bins - 1 else (p_acc >= lo) & (p_acc < hi)
-                    cnt = int(mask.sum())
-                    if cnt > 0:
-                        bins_out.append({
-                            "bin_center": float(0.5 * (lo + hi)),
-                            "pred_acc": float(p_acc[mask].mean()),
-                            "emp_acc": float(y_acc[mask].mean()),
-                            "count": cnt,
-                        })
-                return bins_out
-
-            heldout_cal = {
-                "n_obs": len(confs_arr),
-                "pre_ece": binary_expected_calibration_error(p_err_pre, errs_arr),
-                "post_ece": binary_expected_calibration_error(p_err_post, errs_arr),
-                "pre_brier": brier_score(p_err_pre, errs_arr),
-                "post_brier": brier_score(p_err_post, errs_arr),
-                "pre_bins": _rel_bins(p_err_pre, errs_arr),
-                "post_bins": _rel_bins(p_err_post, errs_arr),
+        # Family-clustered Wilcoxon + Holm-Bonferroni + Cliff's delta vs cascade_full_t0_t1_t2
+        ours_fam = df[df["method"] == "cascade_full_t0_t1_t2"].groupby("family_id")["regret"].mean()
+        baselines = [m for m in methods if m != "cascade_full_t0_t1_t2"]
+        raw_ps: List[float] = []
+        sig_records: Dict[str, Dict[str, float]] = {}
+        for bm in baselines:
+            bm_fam = df[df["method"] == bm].groupby("family_id")["regret"].mean()
+            common = ours_fam.index.intersection(bm_fam.index)
+            x_v = ours_fam.loc[common].to_numpy(dtype=float)
+            y_v = bm_fam.loc[common].to_numpy(dtype=float)
+            p_raw = _safe_wilcoxon_p(x_v, y_v)
+            raw_ps.append(p_raw)
+            sig_records[bm] = {
+                "n_families": int(len(common)),
+                "p_raw": p_raw,
+                "cliffs_delta": cliffs_delta(x_v, y_v),
             }
-            cal_out = runs_dir / "stage4_heldout_calibration.json"
-            cal_out.write_text(json.dumps(heldout_cal, indent=2), encoding="utf-8")
-            print(f"\n=== Stage 4 Held-Out Test Calibration ({n_pools} pools, n={heldout_cal['n_obs']}) ===")
-            print(json.dumps(heldout_cal, indent=2))
+        adj_ps = holm_bonferroni(raw_ps)
+        for bm, p_adj in zip(baselines, adj_ps):
+            sig_records[bm]["p_holm"] = float(p_adj)
 
         fb_summary: Dict[str, Any] = {}
         for m in methods:
@@ -466,10 +512,53 @@ def main() -> int:
                 "n_fallbacks": int(sub_m["fallback_triggered"].sum()),
                 "fallback_rate": float(sub_m["fallback_triggered"].mean()) if len(sub_m) else 0.0,
             }
-        summary_out = runs_dir / "stage4_summary.json"
-        summary_out.write_text(json.dumps({"fallback_summary": fb_summary}, indent=2), encoding="utf-8")
-        print(f"\nSaved fallback summary: {summary_out}")
 
+        summary_payload = {
+            "n_stream_seeds": n_stream_seeds,
+            "locked_nadir": list(DEFAULT_LOCKED_NADIR),
+            "pareto_hypervolume": hv_summary,
+            "regret_vectors": regret_vec_summary,
+            "family_clustered_significance": sig_records,
+            "fallback_summary": fb_summary,
+        }
+        summary_out = runs_dir / "stage4_summary.json"
+        summary_out.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+
+        # Export No Query Left Untouched table
+        regimes: Dict[str, pd.DataFrame] = {
+            "Stable (Cold)": df[df["pass_kind"] == "cold"],
+            "Stable (Warm)": df[df["pass_kind"] == "warm"],
+            "OOD Hard": df[df["is_ood"] == True],  # noqa: E712
+        }
+        t_out_dir = runs_dir if args.dry_run else Path(args.tables_dir)
+        export_no_query_untouched_table(regimes, t_out_dir)
+
+        iso_x = np.asarray(locked.get("iso_x_thresholds", []), dtype=float)
+        iso_y = np.asarray(locked.get("iso_y_thresholds", []), dtype=float)
+        if len(iso_x) >= 2 and len(iso_x) == len(iso_y):
+            test_confs: List[float] = []
+            test_errs: List[float] = []
+            for pool in test_pools:
+                for _, q_text, task in base_queries:
+                    p1_cal = t1_cache.predict(t1_cloud, q_text, attrs, tool_menu, s_hash)
+                    sc_cal = score_pool(pool, p1_cal.weights, "weighted_sum")
+                    reg_cal = regret(pool.df, sc_cal, task.weights, attrs)
+                    test_confs.append(float(p1_cal.confidence))
+                    test_errs.append(1.0 if reg_cal > 1e-9 else 0.0)
+            confs_arr = np.asarray(test_confs, dtype=float)
+            errs_arr = np.asarray(test_errs, dtype=float)
+            p_err_pre = np.clip(1.0 - confs_arr, 0.0, 1.0)
+            p_err_post = np.clip(np.interp(confs_arr, iso_x, iso_y), 0.0, 1.0)
+            heldout_cal = {
+                "n_obs": len(confs_arr),
+                "pre_ece": binary_expected_calibration_error(p_err_pre, errs_arr),
+                "post_ece": binary_expected_calibration_error(p_err_post, errs_arr),
+                "pre_brier": brier_score(p_err_pre, errs_arr),
+                "post_brier": brier_score(p_err_post, errs_arr),
+            }
+            (runs_dir / "stage4_heldout_calibration.json").write_text(json.dumps(heldout_cal, indent=2), encoding="utf-8")
+
+        # Paraphrase ablation CSV (kept for stage_figures compatibility)
         para_rows: List[Dict[str, Any]] = []
         idx_c_para = SemanticIndex(tmp_dir / "para_cloud.db", embedder)
         idx_e_para = ExactHashIndex()
@@ -494,36 +583,22 @@ def main() -> int:
             allow_tier2_write_back=allow_t2_wb,
         )
         for task in tasks_list:
-            ctrl_c_para.decide_with_caches(
-                task.description,
-                test_pools[0],
-                t1_cache=t1_cache,
-                t2_cache=t2_cache,
-                strategy_override="weighted_sum",
-                schema_hash_str=s_hash,
-                llm_provider=cfg.llm.provider,
-                llm_model=cfg.llm.model,
-                reasoner_mode="DirectWeightReasoner",
-                llm_temperature=cfg.llm.temperature,
-                tier1_label="decision",
-                allow_write_back=True,
-            )
-            ctrl_e_para.decide_with_caches(
-                task.description,
-                test_pools[0],
-                t1_cache=t1_cache,
-                t2_cache=t2_cache,
-                strategy_override="weighted_sum",
-                schema_hash_str=s_hash,
-                llm_provider=cfg.llm.provider,
-                llm_model=cfg.llm.model,
-                reasoner_mode="DirectWeightReasoner",
-                llm_temperature=cfg.llm.temperature,
-                tier1_label="decision",
-                allow_write_back=True,
-            )
-
-        para_queries = [(qk, qt, t) for qk, qt, t in warm_queries if qk == "paraphrased"]
+            for ctrl_p in (ctrl_c_para, ctrl_e_para):
+                ctrl_p.decide_with_caches(
+                    task.description,
+                    test_pools[0],
+                    t1_cache=t1_cache,
+                    t2_cache=t2_cache,
+                    strategy_override="weighted_sum",
+                    schema_hash_str=s_hash,
+                    llm_provider=cfg.llm.provider,
+                    llm_model=cfg.llm.model,
+                    reasoner_mode="DirectWeightReasoner",
+                    llm_temperature=cfg.llm.temperature,
+                    tier1_label="decision",
+                    allow_write_back=True,
+                )
+        para_queries = [(qk, qt, t) for qk, qt, t in base_queries if qk == "paraphrased"]
         for p_idx, pool in enumerate(test_pools):
             pool_seed = base_seed + 10 + p_idx
             for q_kind, q_text, task in para_queries:
@@ -555,6 +630,8 @@ def main() -> int:
                             "pass_kind": "warm",
                             "query_kind": q_kind,
                             "difficulty": task.tier,
+                            "is_ood": bool(task.is_ood),
+                            "family_id": str(task.family_id or task.task_key),
                             "task_key": task.task_key,
                             "pool_seed": pool_seed,
                             "tier_used": dec_p.tier,
@@ -568,31 +645,15 @@ def main() -> int:
                             "t2_cost_usd": ct2,
                             "total_cost_usd": ct1 + ct2,
                             "write_back_poison": int(dec_p.tier == "index" and reg_p > 0.01),
+                            "fallback_triggered": int(dec_p.fallback_triggered),
+                            "valid_weights": bool(_is_valid_simplex(dec_p.weights, attrs)),
                             "is_synthetic_data": False,
                         }
                     )
-
         para_df = pd.DataFrame(para_rows)
         para_out = runs_dir / "stage4_cloud_iaas_paraphrase_ablation.csv"
         para_df.to_csv(para_out, index=False)
-        para_summary = []
-        for method_name in ("cascade_full_t0_t1_t2", "exact_hash_t0_t1_t2"):
-            sub_p = para_df[para_df["method"] == method_name]
-            hits_p = sub_p[sub_p["tier_used"] == "index"]
-            poison_p = float(hits_p["write_back_poison"].mean() * 100.0) if len(hits_p) else 0.0
-            para_summary.append([
-                method_name,
-                len(sub_p),
-                f"{warm_t0_hit_rate(sub_p['tier_used'].tolist(), sub_p['pass_kind'].tolist()) * 100.0:.1f}%",
-                f"{sub_p['latency_ms'].median():.1f}",
-                f"{np.percentile(sub_p['latency_ms'], 95):.1f}",
-                f"${sub_p['total_cost_usd'].mean() * 1000.0:.4f}",
-                f"{sub_p['top1_hit'].mean():.4f}",
-                f"{poison_p:.2f}%",
-            ])
-        print("\n=== Stage 4 Paraphrased Warm Stream (Exact-Populated T0 -> Paraphrases x Pools) ===")
-        print(tabulate(para_summary, headers=["method", "n", "warm_t0_hit%", "warm_p50_ms", "warm_p95_ms", "cost_per_1k", "top1_hit", "warm_poison%"], tablefmt="github"))
-        print(f"Saved: {para_out} (synthetic_rows={int(para_df['is_synthetic_data'].sum())})")
+        print(f"\nSaved: {out_path}, {summary_out}, {para_out}")
     return 0
 
 

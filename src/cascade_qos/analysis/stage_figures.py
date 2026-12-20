@@ -1590,7 +1590,7 @@ def export_no_query_untouched_table(
         ),
         encoding="utf-8",
     )
-    return [t4_tex]
+    return [t4_csv, t4_tex]
 
 
 def build_paper_artifacts(
