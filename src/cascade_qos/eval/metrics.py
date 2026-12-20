@@ -870,3 +870,30 @@ def build_no_query_untouched_table(records_by_regime: Dict[str, pd.DataFrame]) -
             }
         )
     return pd.DataFrame(rows)
+
+
+def crc_threshold_raw(
+    confs: Sequence[float],
+    losses: Sequence[float],
+    alpha: float = 0.05,
+) -> float:
+    """Finite-sample Conformal Risk Control threshold on raw confidence scores.
+
+    Finds the smallest candidate threshold ``tau`` among observed confidence
+    scores such that ``(sum_admitted_loss + 1.0) / (n + 1.0) <= alpha``, where
+    ``n = len(confs)`` and ``sum_admitted_loss`` sums ``losses[i]`` over
+    ``confs[i] >= tau``. Returns ``1.0`` if empty or infeasible.
+    """
+    if len(confs) != len(losses):
+        raise ValueError(f"confs and losses must have equal length, got {len(confs)} and {len(losses)}")
+    n = len(confs)
+    if n == 0:
+        return 1.0
+    conf_arr = np.asarray(confs, dtype=float)
+    loss_arr = np.asarray(losses, dtype=float)
+    for t in sorted(set(float(c) for c in conf_arr)):
+        sum_admitted_loss = float(loss_arr[conf_arr >= t].sum())
+        if (sum_admitted_loss + 1.0) / (n + 1.0) <= alpha:
+            return float(t)
+    return 1.0
+

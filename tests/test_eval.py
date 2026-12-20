@@ -582,3 +582,31 @@ def test_run_stage4_stress_dry_run(tmp_path):
     assert onl_df["phase"].nunique() >= 2
     assert "cache_evictions" in onl_df.columns
     assert not onl_df["is_synthetic_data"].any()
+
+
+def test_crc_raw_scores_alpha_005_feasible():
+    from cascade_qos.eval.metrics import crc_threshold_raw
+
+    # 50 calibration families with 1 error -> (1 + 1) / 51 = 0.0392 <= 0.05
+    tau = crc_threshold_raw(confs=[0.5] * 5 + [0.8] * 45, losses=[1.0] + [0.0] * 49, alpha=0.05)
+    assert tau < 1.0
+    assert tau == pytest.approx(0.5)
+
+
+def test_crc_threshold_raw_edge_cases():
+    from cascade_qos.eval.metrics import crc_threshold_raw
+
+    # Low-conf items have errors, high-conf items are clean -> selects 0.8
+    tau = crc_threshold_raw(confs=[0.5] * 5 + [0.8] * 45, losses=[1.0] * 5 + [0.0] * 45, alpha=0.05)
+    assert tau == pytest.approx(0.8)
+
+    # Infeasible when n=10 at alpha=0.05 (1/11 = 0.0909 > 0.05) -> returns 1.0
+    assert crc_threshold_raw(confs=[0.9] * 10, losses=[0.0] * 10, alpha=0.05) == pytest.approx(1.0)
+
+    # Empty -> 1.0
+    assert crc_threshold_raw(confs=[], losses=[], alpha=0.05) == pytest.approx(1.0)
+
+    # Mismatched lengths -> ValueError
+    with pytest.raises(ValueError):
+        crc_threshold_raw(confs=[0.5, 0.8], losses=[0.0], alpha=0.05)
+
