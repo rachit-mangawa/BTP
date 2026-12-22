@@ -9,7 +9,8 @@ from cascade_qos.data.preprocessing import sample_candidate_pool
 from cascade_qos.tiers.cascade import CascadeController, compute_pool_perception
 from cascade_qos.tiers.tier0_index import SemanticIndex
 from cascade_qos.tiers.tier1_supervised import NonDecoupledLLMCascade, SupervisedWeightRegressor
-from cascade_qos.tiers.tier2_llm import AgentController, ClassificationReasoner, DirectWeightReasoner, MockBackend
+from cascade_qos.tiers.backends import MockBackend
+from cascade_qos.tiers.reasoners import AgentController, ClassificationReasoner, DirectWeightReasoner
 from cascade_qos.tiers.validation import DEFAULT_TOOL_MENU
 from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, QWS_ATTRIBUTE_COLUMNS, CandidatePool
 from test_tiers import _FakeEmbedder, _FakeSystem1
@@ -72,7 +73,7 @@ def test_agent_controller_and_cascade_edge_cases(tmp_path, synthetic_qws_normali
 
 def test_tier0_hit_does_not_duplicate_index_rows_and_ollama_env(tmp_path, monkeypatch, synthetic_qws_normalized):
     import sqlite3
-    from cascade_qos.tiers.tier2_llm import OllamaBackend
+    from cascade_qos.tiers.backends import OllamaBackend
 
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11435/")
     assert OllamaBackend().host == "http://127.0.0.1:11435"

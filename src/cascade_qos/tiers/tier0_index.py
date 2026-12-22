@@ -52,6 +52,7 @@ class SemanticIndex:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.embedder = embedder
         self._lock = threading.Lock()
+        self._current_step = 0
         conn = sqlite3.connect(self.db_path)
         try:
             conn.execute(
@@ -60,8 +61,12 @@ class SemanticIndex:
                 "task_text TEXT NOT NULL, "
                 "embedding BLOB NOT NULL, "
                 "weights_json TEXT NOT NULL, "
-                "strategy TEXT NOT NULL)"
+                "strategy TEXT NOT NULL, "
+                "created_step INTEGER NOT NULL DEFAULT 0)"
             )
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(intent_index)").fetchall()}
+            if "created_step" not in cols:
+                conn.execute("ALTER TABLE intent_index ADD COLUMN created_step INTEGER NOT NULL DEFAULT 0")
             conn.commit()
         finally:
             conn.close()
@@ -72,18 +77,62 @@ class SemanticIndex:
         norm = float(np.linalg.norm(v))
         return v / norm if norm > 0.0 else v
 
-    def add(self, task_text: str, weights: Dict[str, float], strategy: str) -> None:
+    def add(
+        self,
+        task_text: str,
+        weights: Dict[str, float],
+        strategy: str,
+        created_step: Optional[int] = None,
+    ) -> None:
         vec = self._normalize(self.embedder.embed(task_text))
         blob = vec.tobytes()
         w_json = json.dumps(weights)
         with self._lock:
+            step = self._current_step if created_step is None else int(created_step)
             conn = sqlite3.connect(self.db_path)
             try:
                 conn.execute(
-                    "INSERT INTO intent_index (task_text, embedding, weights_json, strategy) VALUES (?, ?, ?, ?)",
-                    (task_text, blob, w_json, strategy),
+                    "INSERT INTO intent_index (task_text, embedding, weights_json, strategy, created_step) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (task_text, blob, w_json, strategy, step),
                 )
                 conn.commit()
+            finally:
+                conn.close()
+
+    def size(self) -> int:
+        """Return the number of active rows in the semantic index."""
+        with self._lock:
+            conn = sqlite3.connect(self.db_path)
+            try:
+                row = conn.execute("SELECT COUNT(*) FROM intent_index").fetchone()
+                return int(row[0]) if row else 0
+            finally:
+                conn.close()
+
+    def evict_oldest_and_expired(self, current_step: int, max_entries: int, ttl_steps: int) -> int:
+        """Evict rows with ``created_step <= current_step - ttl_steps`` and trim oldest rows above ``max_entries``."""
+        with self._lock:
+            self._current_step = int(current_step)
+            cutoff = int(current_step) - int(ttl_steps)
+            conn = sqlite3.connect(self.db_path)
+            try:
+                cur = conn.execute("DELETE FROM intent_index WHERE created_step <= ?", (cutoff,))
+                evicted = int(cur.rowcount or 0)
+                if max_entries >= 0:
+                    row = conn.execute("SELECT COUNT(*) FROM intent_index").fetchone()
+                    remaining = int(row[0]) if row else 0
+                    if remaining > max_entries:
+                        excess = remaining - int(max_entries)
+                        cur = conn.execute(
+                            "DELETE FROM intent_index WHERE id IN ("
+                            "SELECT id FROM intent_index ORDER BY created_step ASC, id ASC LIMIT ?"
+                            ")",
+                            (excess,),
+                        )
+                        evicted += int(cur.rowcount or 0)
+                conn.commit()
+                return evicted
             finally:
                 conn.close()
 

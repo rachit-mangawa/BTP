@@ -31,13 +31,9 @@ from cascade_qos.tiers.rate_limit import RateLimiter
 from cascade_qos.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
 from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
 from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
-from cascade_qos.tiers.tier2_llm import (
-    AgentController,
-    DirectWeightReasoner,
-    MockBackend,
-    Tier2LLMCache,
-    build_backend_from_config,
-)
+from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
+from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
+from cascade_qos.tiers.tier2_cache import Tier2LLMCache
 from cascade_qos.types import CandidatePool
 
 

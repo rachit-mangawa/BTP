@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import tempfile
 import time
 from pathlib import Path
@@ -26,14 +25,10 @@ from cascade_qos.tiers.rate_limit import RateLimiter
 from cascade_qos.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
 from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
 from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
+from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
+from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
 from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
-from cascade_qos.tiers.tier2_llm import (
-    AgentController,
-    DirectWeightReasoner,
-    MockBackend,
-    Tier2LLMCache,
-    build_backend_from_config,
-)
+from cascade_qos.tiers.tier2_cache import Tier2LLMCache
 from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
 from run_stage3_indexer_decision import CLOUD_IAAS_PARAPHRASES
 
@@ -61,41 +56,6 @@ def _load_locked_thresholds(locked_path: Path, cfg: Any) -> Tuple[float, float]:
         locked = json.loads(locked_path.read_text(encoding="utf-8"))
         return float(locked["tau_t0_star"]), float(locked["tau_t1_star"])
     return float(cfg.cascade.similarity_threshold), float(cfg.cascade.confidence_threshold)
-
-
-def _evict_t0_ttl_and_capacity(
-    idx: SemanticIndex,
-    entries: List[Tuple[int, str]],
-    current_step: int,
-    ttl_steps: int,
-    max_entries: int,
-) -> Tuple[List[Tuple[int, str]], int]:
-    """Enforce TTL expiry and bounded-capacity FIFO eviction on SemanticIndex."""
-    expired = [txt for step, txt in entries if (current_step - step) >= ttl_steps]
-    kept = [(step, txt) for step, txt in entries if (current_step - step) < ttl_steps]
-    while len(kept) > max_entries:
-        _, evicted_txt = kept.pop(0)
-        expired.append(evicted_txt)
-    if expired:
-        with idx._lock:
-            conn = sqlite3.connect(idx.db_path)
-            try:
-                for txt in set(expired):
-                    conn.execute("DELETE FROM intent_index WHERE task_text = ?", (txt,))
-                conn.commit()
-            finally:
-                conn.close()
-    return kept, len(expired)
-
-
-def _t0_size(idx: SemanticIndex) -> int:
-    with idx._lock:
-        conn = sqlite3.connect(idx.db_path)
-        try:
-            row = conn.execute("SELECT COUNT(*) FROM intent_index").fetchone()
-            return int(row[0]) if row else 0
-        finally:
-            conn.close()
 
 
 def run_stage4_scalability(
@@ -286,8 +246,6 @@ def run_stage4_online_stream(
 
     rows: List[Dict[str, Any]] = []
     tiers_hist: List[str] = []
-    t0_entries: List[Tuple[int, str]] = []
-    seen_texts = set()
     cum_cas_cost = 0.0
     cum_llm_cost = 0.0
     baseline_call_cost = (1000.0 / 1e6) * cfg.pricing.default_input_per_1m_usd + (150.0 / 1e6) * cfg.pricing.default_output_per_1m_usd
@@ -301,8 +259,7 @@ def run_stage4_online_stream(
             bucket = novel_items
 
         phase, task_key, desc, ref_w = bucket[int(rng.integers(0, len(bucket)))]
-        t0_entries, n_evicted = _evict_t0_ttl_and_capacity(idx, t0_entries, req_i, ttl_steps, max_t0_entries)
-        seen_texts = {txt for _, txt in t0_entries}
+        n_evicted = idx.evict_oldest_and_expired(req_i, max_t0_entries, ttl_steps)
 
         pool = sample_cloud_iaas_pool(norm_df, n=pool_size, seed=seed + req_i)
         dec = ctrl.decide_with_caches(
@@ -319,9 +276,6 @@ def run_stage4_online_stream(
             tier1_label="decision",
             allow_write_back=True,
         )
-        if dec.tier == "decision" and desc not in seen_texts:
-            t0_entries.append((req_i, desc))
-            seen_texts.add(desc)
 
         r_val = regret(pool.df, dec.ranking, ref_w, attrs)
         lat_ms = dec.latency_seconds * 1000.0
@@ -344,7 +298,7 @@ def run_stage4_online_stream(
             "strategy": dec.strategy,
             "regret": round(r_val, 6),
             "cache_evictions": n_evicted,
-            "t0_index_size": _t0_size(idx),
+            "t0_index_size": idx.size(),
             "rolling_t0_pct": round(sum(1 for t in win if t == "index") * 100.0 / wn, 2),
             "rolling_t1_pct": round(sum(1 for t in win if t in ("decision", "local_embed", "laya")) * 100.0 / wn, 2),
             "rolling_t2_pct": round(sum(1 for t in win if t == "llm") * 100.0 / wn, 2),

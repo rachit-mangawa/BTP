@@ -7,14 +7,12 @@ import pytest
 
 from cascade_qos.tiers.tier0_index import SemanticIndex
 from cascade_qos.tiers.tier1_laya import LayaDecisionModel
-from cascade_qos.tiers.tier2_llm import (
+from cascade_qos.tiers.backends import MockBackend
+from cascade_qos.tiers.memory import MemoryStore, format_digest, make_record
+from cascade_qos.tiers.reasoners import (
     AgentController,
     DirectWeightReasoner,
     LLMOutputParseError,
-    MemoryStore,
-    MockBackend,
-    format_digest,
-    make_record,
     parse_llm_json,
 )
 from cascade_qos.tiers.validation import default_degenerate_threshold, validate_agent_output
@@ -313,7 +311,7 @@ def test_parse_llm_json_and_memory_store(tmp_path):
 def test_build_backend_from_config_providers_and_toml(monkeypatch, tmp_path):
     from cascade_qos.config import LLMConfig, load_config, load_dotenv
     from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel, build_system1_from_config
-    from cascade_qos.tiers.tier2_llm import OllamaBackend, OpenAIBackend, build_backend_from_config
+    from cascade_qos.tiers.backends import OllamaBackend, OpenAIBackend, build_backend_from_config
 
     monkeypatch.setenv("NVIDIA_API_KEY", "nv-test")
     monkeypatch.setenv("GEMINI_API_KEY", "gem-test")
@@ -358,8 +356,7 @@ def test_build_backend_from_config_providers_and_toml(monkeypatch, tmp_path):
 def test_direct_weight_reasoner_cloud_iaas_anchors_and_strict_json(tmp_path):
     import pandas as pd
     from cascade_qos.data.tasks import CLOUD_IAAS_TASK_PROFILE_BY_KEY, CLOUD_IAAS_TASKS
-    from cascade_qos.tiers.tier2_llm import PoolPerception
-    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, PoolPerception
 
     class _SpyBackend:
         def __init__(self, reply: str) -> None:
@@ -397,3 +394,31 @@ def test_direct_weight_reasoner_cloud_iaas_anchors_and_strict_json(tmp_path):
     pool = CandidatePool(pd.DataFrame([{c: 0.5 for c in attrs}], index=["s0"]), attrs)
     dec = agent.decide("compute task", pool, use_memory=False, use_cache=False)
     assert dec.fallback_triggered
+
+
+def test_semantic_index_size_and_eviction(tmp_path):
+    idx = SemanticIndex(tmp_path / "evict.db", _FakeEmbedder())
+    assert idx.size() == 0
+
+    w = {c: 1.0 / len(QWS_ATTRIBUTE_COLUMNS) for c in QWS_ATTRIBUTE_COLUMNS}
+    idx.add("alpha task", w, "topsis", created_step=0)
+    idx.add("beta task", w, "topsis", created_step=5)
+    idx.add("gamma task", w, "topsis", created_step=10)
+    assert idx.size() == 3
+
+    # At step 15 with ttl_steps=15, created_step <= 0 is expired ("alpha task")
+    evicted = idx.evict_oldest_and_expired(current_step=15, max_entries=5, ttl_steps=15)
+    assert evicted == 1
+    assert idx.size() == 2
+    assert idx.query("alpha task", similarity_threshold=0.99) is None
+    assert idx.query("beta task", similarity_threshold=0.99) is not None
+
+    # Adding at implicit current_step (15) and capping max_entries=2 evicts oldest ("beta task")
+    idx.add("delta task", w, "topsis")
+    assert idx.size() == 3
+    evicted_cap = idx.evict_oldest_and_expired(current_step=15, max_entries=2, ttl_steps=15)
+    assert evicted_cap == 1
+    assert idx.size() == 2
+    assert idx.query("beta task", similarity_threshold=0.99) is None
+    assert idx.query("gamma task", similarity_threshold=0.99) is not None
+    assert idx.query("delta task", similarity_threshold=0.99) is not None

@@ -25,12 +25,8 @@ from cascade_qos.eval.metrics import (
 )
 from cascade_qos.mcdm.dispatch import score_pool
 from cascade_qos.tiers.tier1_gemini_decision import build_system1_from_config
-from cascade_qos.tiers.tier2_llm import (
-    AgentController,
-    ClassificationReasoner,
-    MockBackend,
-    build_backend_from_config,
-)
+from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
+from cascade_qos.tiers.reasoners import AgentController, ClassificationReasoner
 from cascade_qos.tiers.validation import validate_agent_output
 from cascade_qos.types import QWS_ATTRIBUTE_COLUMNS, CandidatePool
 

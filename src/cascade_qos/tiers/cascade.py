@@ -9,13 +9,14 @@ import numpy as np
 
 from cascade_qos.mcdm.dispatch import score_pool
 from cascade_qos.tiers.tier0_index import SemanticIndex
-from cascade_qos.tiers.tier2_llm import AgentController, new_record_id
+from cascade_qos.tiers.memory import new_record_id
+from cascade_qos.tiers.reasoners import AgentController
 from cascade_qos.tiers.validation import validate_agent_output
 from cascade_qos.types import CandidatePool, CascadeDecision, PoolPerception, System1Model
 
 if TYPE_CHECKING:
     from cascade_qos.tiers.tier1_cache import Tier1DecisionCache
-    from cascade_qos.tiers.tier2_llm import Tier2LLMCache
+    from cascade_qos.tiers.tier2_cache import Tier2LLMCache
 
 
 def compute_pool_perception(pool: CandidatePool) -> PoolPerception:

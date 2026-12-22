@@ -22,7 +22,7 @@ from cascade_qos.eval.metrics import ndcg_at_k, regret, weight_cosine_similarity
 from cascade_qos.mcdm.dispatch import score_pool
 from cascade_qos.tiers.tier0_index import SentenceTransformerEmbedder
 from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES, LocalEmbeddingTier1
-from cascade_qos.tiers.tier2_llm import summarize_pool
+from cascade_qos.tiers.memory import summarize_pool
 from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
 
 

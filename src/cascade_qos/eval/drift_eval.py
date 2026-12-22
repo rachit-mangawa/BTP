@@ -21,7 +21,7 @@ from cascade_qos.eval.stable import _execute_trials
 from cascade_qos.eval.storage import ExperimentStorage
 from cascade_qos.mcdm.topsis import topsis
 from cascade_qos.tiers.cascade import CascadeController
-from cascade_qos.tiers.tier2_llm import AgentController
+from cascade_qos.tiers.reasoners import AgentController
 from cascade_qos.types import CandidatePool, HeldOutTask, TaskProfile
 
 DRIFT_CONDITIONS = (

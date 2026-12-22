@@ -19,7 +19,7 @@ from cascade_qos.eval.metrics import dollar_cost_per_1k, regret, stability
 from cascade_qos.mcdm.dispatch import score_pool
 from cascade_qos.mcdm.topsis import topsis
 from cascade_qos.tiers.cascade import CascadeController
-from cascade_qos.tiers.tier2_llm import AgentController
+from cascade_qos.tiers.reasoners import AgentController
 from cascade_qos.types import CandidatePool
 
 

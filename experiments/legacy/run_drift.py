@@ -16,7 +16,7 @@ from cascade_qos.config import load_config
 from cascade_qos.data.preprocessing import sample_candidate_pool
 from cascade_qos.data.qws import load_qws_normalized
 from cascade_qos.data.tasks import HELD_OUT_TASKS, TASK_PROFILES, WSDREAM_ATTRIBUTE_COLUMNS
-from cascade_qos.eval.protocols import (
+from cascade_qos.eval.drift_eval import (
     DRIFT_KEY_COLUMNS,
     DRIFT_RESULT_FIELDS,
     run_drift_protocol,
@@ -26,12 +26,11 @@ from cascade_qos.eval.storage import CsvStorage
 from cascade_qos.tiers.cascade import CascadeController
 from cascade_qos.tiers.tier0_index import SemanticIndex
 from cascade_qos.tiers.tier1_gemini_decision import build_system1_from_config
-from cascade_qos.tiers.tier2_llm import (
+from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
+from cascade_qos.tiers.reasoners import (
     AgentController,
     ClassificationReasoner,
     DirectWeightReasoner,
-    MockBackend,
-    build_backend_from_config,
 )
 from cascade_qos.types import QWS_ATTRIBUTE_COLUMNS, CandidatePool
 

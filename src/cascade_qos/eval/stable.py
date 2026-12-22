@@ -31,7 +31,7 @@ from cascade_qos.mcdm.topsis import topsis
 from cascade_qos.mcdm.weighted_sum import weighted_sum
 from cascade_qos.tiers.cascade import CascadeController
 from cascade_qos.tiers.tier0_index import SemanticIndex
-from cascade_qos.tiers.tier2_llm import AgentController
+from cascade_qos.tiers.reasoners import AgentController
 from cascade_qos.types import CandidatePool, HeldOutTask, TaskProfile
 
 STABLE_CONDITIONS = ("global_fixed", "lookup_table", "agent_weights_only", "agent_full", "cascade")

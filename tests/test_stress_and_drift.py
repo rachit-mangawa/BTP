@@ -9,17 +9,20 @@ from cascade_qos.analysis.figures import build_all_figures
 from cascade_qos.analysis.tables import build_all_tables
 from cascade_qos.data.tasks import HELD_OUT_TASKS, TASK_PROFILES
 from cascade_qos.eval.drift import find_common_top_choice, make_drift_alert_fn, simulate_drift_sequence
-from cascade_qos.eval.protocols import (
+from cascade_qos.eval.drift_eval import (
     DRIFT_KEY_COLUMNS,
     DRIFT_RESULT_FIELDS,
+    run_drift_protocol,
+)
+from cascade_qos.eval.stable import (
     STABLE_KEY_COLUMNS,
     STABLE_RESULT_FIELDS,
-    run_drift_protocol,
-    run_stability_protocol,
     run_stable_protocol,
 )
 from cascade_qos.eval.storage import CsvStorage
-from cascade_qos.tiers.tier2_llm import AgentController, DirectWeightReasoner, MockBackend
+from cascade_qos.eval.stress import run_stability_protocol
+from cascade_qos.tiers.backends import MockBackend
+from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
 from cascade_qos.types import QWS_ATTRIBUTE_COLUMNS, CandidatePool
 
 

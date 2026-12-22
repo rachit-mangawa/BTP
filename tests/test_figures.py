@@ -7,16 +7,19 @@ import pytest
 
 from cascade_qos.analysis.figures import build_all_figures
 from cascade_qos.data.tasks import HELD_OUT_TASKS, TASK_LOOKUP_TABLE, TASK_PROFILES
-from cascade_qos.eval.protocols import (
+from cascade_qos.eval.drift_eval import (
     DRIFT_KEY_COLUMNS,
     DRIFT_RESULT_FIELDS,
+    run_drift_protocol,
+)
+from cascade_qos.eval.stable import (
     STABLE_KEY_COLUMNS,
     STABLE_RESULT_FIELDS,
-    run_drift_protocol,
     run_stable_protocol,
 )
 from cascade_qos.eval.storage import CsvStorage
-from cascade_qos.tiers.tier2_llm import AgentController, DirectWeightReasoner, MockBackend
+from cascade_qos.tiers.backends import MockBackend
+from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
 from cascade_qos.types import QWS_ATTRIBUTE_COLUMNS, CandidatePool
 
 
@@ -37,12 +40,12 @@ def test_expanded_metrics_and_all_figures(tmp_path, synthetic_qws_normalized):
         wilcoxon_p_value,
         write_back_poison_rate,
     )
-    from cascade_qos.eval.protocols import (
+    from cascade_qos.eval.drift_eval import run_wsdream2_drift_protocol
+    from cascade_qos.eval.stress import (
         run_missingness_protocol,
         run_online_stream_protocol,
         run_scalability_protocol,
         run_threshold_grid_protocol,
-        run_wsdream2_drift_protocol,
     )
     from cascade_qos.tiers.cascade import CascadeController
     from cascade_qos.tiers.tier0_index import SemanticIndex

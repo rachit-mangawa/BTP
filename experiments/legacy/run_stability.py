@@ -15,13 +15,9 @@ from cascade_qos.config import load_config
 from cascade_qos.data.preprocessing import sample_candidate_pool
 from cascade_qos.data.qws import load_qws_normalized
 from cascade_qos.data.tasks import TASK_PROFILES
-from cascade_qos.eval.protocols import run_stability_protocol
-from cascade_qos.tiers.tier2_llm import (
-    AgentController,
-    ClassificationReasoner,
-    MockBackend,
-    build_backend_from_config,
-)
+from cascade_qos.eval.stress import run_stability_protocol
+from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
+from cascade_qos.tiers.reasoners import AgentController, ClassificationReasoner
 from cascade_qos.types import QWS_ATTRIBUTE_COLUMNS, CandidatePool
 
 

@@ -17,14 +17,10 @@ from cascade_qos.config import load_config
 from cascade_qos.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
 from cascade_qos.data.tasks import CLOUD_IAAS_TASK_PROFILE_BY_KEY, CLOUD_IAAS_TASKS
 from cascade_qos.eval.metrics import stability
-from cascade_qos.eval.protocols import run_stability_protocol
+from cascade_qos.eval.stress import run_stability_protocol
+from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
+from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
 from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
-from cascade_qos.tiers.tier2_llm import (
-    AgentController,
-    DirectWeightReasoner,
-    MockBackend,
-    build_backend_from_config,
-)
 from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
 
 

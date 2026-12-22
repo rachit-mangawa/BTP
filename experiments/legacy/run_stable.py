@@ -23,17 +23,13 @@ from cascade_qos.eval.metrics import (
     tier_traffic_split,
     top1_hit_rate,
 )
-from cascade_qos.eval.protocols import STABLE_KEY_COLUMNS, STABLE_RESULT_FIELDS, run_stable_protocol
+from cascade_qos.eval.stable import STABLE_KEY_COLUMNS, STABLE_RESULT_FIELDS, run_stable_protocol
 from cascade_qos.eval.storage import CsvStorage
+from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
 from cascade_qos.tiers.cascade import CascadeController
+from cascade_qos.tiers.reasoners import AgentController, ClassificationReasoner
 from cascade_qos.tiers.tier0_index import SemanticIndex
 from cascade_qos.tiers.tier1_gemini_decision import build_system1_from_config
-from cascade_qos.tiers.tier2_llm import (
-    AgentController,
-    ClassificationReasoner,
-    MockBackend,
-    build_backend_from_config,
-)
 from cascade_qos.types import QWS_ATTRIBUTE_COLUMNS, CandidatePool
 
 
