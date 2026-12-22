@@ -1,5 +1,0 @@
-Condition,Trials,Cum. Drift Regret,Mean Slice Regret,Max Slice Regret,Switches
-Mixed + LLM Reasoner (Ours),20,0.0438,0.0028,0.0246,1.5
-Per-Slice Lookup Table (Oracle),20,0.0020,0.0002,0.0019,1.7
-Naive Service-ID Cache,20,0.2027,0.0110,0.1093,0.0
-Global Fixed,20,0.3998,0.0267,0.1059,2.2

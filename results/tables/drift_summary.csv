@@ -1,5 +1,0 @@
-profile,condition,n_trials,n_censored,mean_lag_rounds,mean_cumulative_drift_regret
-wsdream2,cascade,20,14,3.667,0.0438
-wsdream2,global_fixed,20,4,2.312,0.3998
-wsdream2,lookup_table,20,15,2.6,0.002
-wsdream2,naive_service_id_cache,20,20,,0.2027

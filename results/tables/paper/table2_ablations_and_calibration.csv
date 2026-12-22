@@ -1,5 +1,0 @@
-Variant,Overall Top-1,Warm P50 (ms),Cost/1k (USD),Para. T0 Hit,Poison (%),Fallback (%)
-Mixed + LLM Reasoner (Ours),0.9635,12.9,$0.0979,45.8%,0.00,0.00
-Exact-Hash T0 Ablation,0.9630,0.8,$0.1003,0.0%,0.00,0.00
-Margin Router (T0->T2),0.9443,12.1,$0.0213,—,3.60,0.00
-BGE-small Nearest (Embedder),0.8333,22.9,$0.0000,—,0.00,0.00
