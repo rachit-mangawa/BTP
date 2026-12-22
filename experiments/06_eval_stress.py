@@ -28,8 +28,9 @@ from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
 from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
 from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
 from cascade_qos.tiers.tier2_cache import Tier2LLMCache
+import importlib
 from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
-from run_stage3_indexer_decision import CLOUD_IAAS_PARAPHRASES
+CLOUD_IAAS_PARAPHRASES = importlib.import_module("03_ungated_cache").CLOUD_IAAS_PARAPHRASES
 
 SCALABILITY_POOL_SIZES: Tuple[int, ...] = (25, 100, 500, 2507)
 DEFAULT_SLA_LATENCY_MS: float = 200.0
