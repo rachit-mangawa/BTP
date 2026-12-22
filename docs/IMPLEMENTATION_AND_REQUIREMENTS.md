@@ -11,7 +11,7 @@
 
 ### Runtime & Environment
 - **Python:** `>= 3.13` (managed via `uv` and [pyproject.toml](../pyproject.toml)).
-- **Datasets (Non-Synthetic Guard):** Real Cloud IaaS (`105,715` rows, 7 attrs), WS-DREAM 2 (`30,287,611` rows, 2 attrs), and QWS v2 (`2,507` rows, 9 attrs) downloaded via `experiments/prepare_data.py`. All held-out evaluations and exported CSVs enforce `is_synthetic_data = False`.
+- **Datasets (Non-Synthetic Guard):** Real Cloud IaaS (`105,715` rows, 7 attrs), WS-DREAM 2 (`30,287,611` rows, 2 attrs), and QWS v2 (`2,507` rows, 9 attrs) downloaded via `experiments/00_prepare_data.py`. All held-out evaluations and exported CSVs enforce `is_synthetic_data = False`.
 - **API Keys (`.env`):** Required only for live Tier 1/Tier 2 LLM sweeps (`GEMINI_API_KEY`, `GROQ_API_KEY`, etc.). All unit tests, `--dry-run` pipelines, local Tier 0 embeddings (`all-MiniLM-L6-v2`), and `SupervisedWeightRegressor` run offline without API keys.
 
 ### Architectural & Research Invariants
@@ -44,12 +44,12 @@
 - **Baselines (`src/cascade_qos/tiers/tier1_supervised.py`):**
   - `SupervisedWeightRegressor`: Ridge/MLP on L2-normalized `Train` embeddings predicting simplex weights.
   - `NonDecoupledLLMCascade`: `small -> large` LLM cascade with identical 6-check `validate_agent_output`, retry budget, rate-limit overhead subtraction, and query-level memoization.
-  - Multi-LLM (`--tier2-models`) and multi-embedder (`--embedder-models`) sweep support in `experiments/run_stage4_cascade_test.py`.
+  - Multi-LLM (`--tier2-models`) and multi-embedder (`--embedder-models`) sweep support in `experiments/05_eval_cascade.py`.
 
 ### D. Multi-Dimensional Regret, Hypervolume & Artifacts
 - **8D Regret Suite (`metrics.py`):** `compute_regret_vector` tracks Selection Quality, Cost, Latency SLA, Routing/Escalation, Cache Poisoning, Drift, Instability/Missingness, and MCDM Operator regrets.
 - **Headline & Statistical Rigor:** Fixed-nadir 3D `pareto_hypervolume` (`DEFAULT_LOCKED_NADIR = (0.10, 0.30, 1000.0)` using `p95` latency), `composite_regret_profiles` (`cost_first`, `latency_critical`, `accuracy_first`), family-clustered Wilcoxon + `holm_bonferroni` + `cliffs_delta`, and `build_no_query_untouched_table` (`table4_no_query_untouched.{csv,tex}` separating `Stable (Cold)`, `Stable (Warm)`, and `OOD Hard`).
-- **Reproducibility & Stress Runners:** Added `experiments/run_stage4_stress.py`, `experiments/run_stage4_wsdream2_drift.py`, and `experiments/run_stage4_stability.py`.
+- **Reproducibility & Stress Runners:** Added `experiments/06_eval_stress.py`, `experiments/07_eval_drift.py`, and `experiments/08_eval_stability.py`.
 
 ### E. Test Suite (`tests/`)
 Reorganized into 8 focused modules + `conftest.py` (`55` tests total, **55 passed, 0 skipped, 0 warnings**):
@@ -63,14 +63,14 @@ Run all commands from the worktree root (`.worktrees/research-grade-cascade-qos`
 
 | Command | Purpose |
 | :--- | :--- |
-| `uv run python experiments/prepare_data.py` | Download and verify real Cloud IaaS, WS-DREAM 2, and QWS datasets |
+| `uv run python experiments/00_prepare_data.py` | Download and verify real Cloud IaaS, WS-DREAM 2, and QWS datasets |
 | `uv run pytest -q` | Run full 55-test suite (offline, 0 warnings, 0 skips) |
-| `uv run python experiments/run_stage4_tuning.py --dry-run` | Verify `Train`-CV + raw-score 1D CRC tuning offline |
-| `uv run python experiments/run_stage4_tuning.py` | Run live Stage 4 calibration and lock `stage4_locked_params.json` |
-| `uv run python experiments/run_stage4_cascade_test.py` | Run live 50-family held-out test, OOD Hard slice, and baselines |
-| `uv run python experiments/run_stage4_stress.py` | Run scalability, MCAR + correlated missingness, and online stream |
-| `uv run python experiments/run_stage4_wsdream2_drift.py` | Regenerate `stage4_wsdream2_real_drift.csv` |
-| `uv run python experiments/run_stage4_stability.py` | Regenerate `stage4_cloud_iaas_stability.csv` |
+| `uv run python experiments/04_calibrate_crc.py --dry-run` | Verify `Train`-CV + raw-score 1D CRC tuning offline |
+| `uv run python experiments/04_calibrate_crc.py` | Run live Stage 4 calibration and lock `stage4_locked_params.json` |
+| `uv run python experiments/05_eval_cascade.py` | Run live 50-family held-out test, OOD Hard slice, and baselines |
+| `uv run python experiments/06_eval_stress.py` | Run scalability, MCAR + correlated missingness, and online stream |
+| `uv run python experiments/07_eval_drift.py` | Regenerate `stage4_wsdream2_real_drift.csv` |
+| `uv run python experiments/08_eval_stability.py` | Regenerate `stage4_cloud_iaas_stability.csv` |
 | `uv run python -m cascade_qos.analysis.stage_figures` | Regenerate all paper figures (`fig1`–`fig8`) and LaTeX tables (`table1`–`table6`) |
 
 ---

@@ -169,7 +169,7 @@ def test_run_stage4_stress_dry_run(tmp_path):
     from pathlib import Path
 
     project_root = Path(__file__).resolve().parents[1]
-    script_path = project_root / "experiments" / "run_stage4_stress.py"
+    script_path = project_root / "experiments" / "06_eval_stress.py"
     runs_dir = tmp_path / "runs"
     proc = subprocess.run(
         [

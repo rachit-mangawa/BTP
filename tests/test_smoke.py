@@ -50,7 +50,7 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
 
     runs_dir = tmp_path / "runs"
 
-    r_tune = _run_exp("run_stage4_tuning.py", "--dry-run", "--runs-dir", str(runs_dir))
+    r_tune = _run_exp("04_calibrate_crc.py", "--dry-run", "--runs-dir", str(runs_dir))
     assert r_tune.returncode == 0, r_tune.stderr
     grid_csv = runs_dir / "stage4_calibration_grid.csv"
     locked_json = runs_dir / "stage4_locked_params.json"
@@ -67,7 +67,7 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
     assert locked_data["n_cal_families"] >= 1
 
     r_test = _run_exp(
-        "run_stage4_cascade_test.py",
+        "05_eval_cascade.py",
         "--dry-run",
         "--n-pools",
         "4",
@@ -133,7 +133,7 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
     assert t4_map["Stable (Cold)"] + t4_map["Stable (Warm)"] == int((~test_df["is_ood"]).sum())
 
     r_drift = _run_exp(
-        "run_stage4_wsdream2_drift.py",
+        "07_eval_drift.py",
         "--dry-run",
         "--runs-dir",
         str(runs_dir),
@@ -148,7 +148,7 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
     assert "laya" not in set(drift_df["tier"].astype(str))
     assert all("laya" not in str(t) for t in drift_df["tiers_json"])
 
-    r_stab = _run_exp("run_stage4_stability.py", "--dry-run", "--runs-dir", str(runs_dir))
+    r_stab = _run_exp("08_eval_stability.py", "--dry-run", "--runs-dir", str(runs_dir))
     assert r_stab.returncode == 0, r_stab.stderr
     stab_csv = runs_dir / "stage4_cloud_iaas_stability.csv"
     assert stab_csv.exists()

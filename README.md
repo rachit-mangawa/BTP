@@ -25,15 +25,15 @@
 | Command | Purpose |
 |---------|---------|
 | `uv run pytest -q` | Run full unit, integration, and `--dry-run` smoke suite (`tests/`, 55 tests) |
-| `uv run python experiments/prepare_data.py` | Download and normalize Cloud IaaS, WS-DREAM 2, and QWS datasets |
-| `uv run python experiments/run_stage1_diagnostics.py` | Evaluate local embedding and MCDM gate baselines (Stage 1) |
-| `uv run python experiments/run_stage2_decision_only.py` | Evaluate standalone Tier 1 `gemini-decision-1` (Stage 2) |
-| `uv run python experiments/run_stage3_indexer_decision.py` | Evaluate Tier 0 + Tier 1 with un-gated write-back (Stage 3) |
-| `uv run python experiments/run_stage4_tuning.py` | Run 5-fold `Train`-CV (`tau_t1_star`, `tau_t1_cost_matched`) and raw-score 1D CRC ($\alpha=0.05$) on 50 Cal families |
-| `uv run python experiments/run_stage4_cascade_test.py` | Run 50-family held-out test (incl. 20 OOD Hard tasks), multi-seed cold/warm stream, and baselines |
-| `uv run python experiments/run_stage4_stress.py` | Run scalability, MCAR + correlated missingness, and online stream stress suites |
-| `uv run python experiments/run_stage4_wsdream2_drift.py` | Run WS-DREAM 2 real-data drift evaluation |
-| `uv run python experiments/run_stage4_stability.py` | Run repeated-prompt stability evaluation |
+| `uv run python experiments/00_prepare_data.py` | Download and normalize Cloud IaaS, WS-DREAM 2, and QWS datasets |
+| `uv run python experiments/01_local_baselines.py` | Evaluate local embedding and MCDM gate baselines (Stage 1) |
+| `uv run python experiments/02_tier1_classifier.py` | Evaluate standalone Tier 1 `gemini-decision-1` (Stage 2) |
+| `uv run python experiments/03_ungated_cache.py` | Evaluate Tier 0 + Tier 1 with un-gated write-back (Stage 3) |
+| `uv run python experiments/04_calibrate_crc.py` | Run 5-fold `Train`-CV (`tau_t1_star`, `tau_t1_cost_matched`) and raw-score 1D CRC ($\alpha=0.05$) on 50 Cal families |
+| `uv run python experiments/05_eval_cascade.py` | Run 50-family held-out test (incl. 20 OOD Hard tasks), multi-seed cold/warm stream, and baselines |
+| `uv run python experiments/06_eval_stress.py` | Run scalability, MCAR + correlated missingness, and online stream stress suites |
+| `uv run python experiments/07_eval_drift.py` | Run WS-DREAM 2 real-data drift evaluation |
+| `uv run python experiments/08_eval_stability.py` | Run repeated-prompt stability evaluation |
 | `uv run python -m cascade_qos.analysis.stage_figures` | Regenerate Stage 1-4 figures (`fig1`-`fig8`) and LaTeX tables (`table1`-`table6`) from `results/runs/` |
 
 All experiment scripts accept `--config path/to/config.yaml` (default: [config.yaml](config.yaml)).
