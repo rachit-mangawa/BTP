@@ -8,7 +8,7 @@
 flowchart LR
     Q["Query q + Live Pool S_t"] --> E["all-MiniLM-L6-v2 Embedder"]
     E --> T0{"Tier 0: SemanticIndex\ncos >= 0.85"}
-    T0 -- "Hit: cached w_k" --> MCDM["Deterministic MCDM\nBenefitNormalize(S_t) + score_pool"]
+    T0 -- "Hit: cached w_k" --> MCDM["Deterministic MCDM\nPoolPerception + score_pool\n(weighted_sum | topsis | skyline_then_topsis)"]
     T0 -- "Miss" --> T1["Tier 1: GeminiDecisionModel\nChoice mode over 7 archetypes"]
     T1 --> G1{"c_1 >= tau_esc (0.60)?"}
     G1 -- "Yes" --> G2{"c_1 >= tau_write (0.70)?"}
@@ -25,19 +25,21 @@ flowchart LR
 
 - **`src/cascade_qos/types.py`**: Core immutable/structured contracts (`CandidatePool`, `CascadeDecision`, `PoolPerception`, `System1Model`) and canonical attribute lists (`CLOUD_IAAS_ATTRIBUTE_COLUMNS`, `WSDREAM_ATTRIBUTE_COLUMNS`).
 - **`src/cascade_qos/config.py`**: Typed dataclasses (`AppConfig`, `CascadeConfig`, `LLMConfig`, `RateLimitConfig`, `EvalConfig`, `DriftConfig`) loaded from `config.yaml`.
-- **`src/cascade_qos/data/`**: Dataset ingestion (`cloud_iaas.py`, `wsdream.py`, `qws.py`), benefit-oriented normalization (`preprocessing.py`), and task definitions (`tasks.py`). Every loader verifies `is_synthetic_data=False`.
+- **`src/cascade_qos/data/`**: Dataset ingestion (`cloud_iaas.py`, `wsdream.py`, `qws.py`), benefit-oriented normalization (`preprocessing.py`), and family-disjoint 3-way splits (`cloud_iaas_splits.py`, `tasks.py`). Every loader verifies `is_synthetic_data=False`.
 - **`src/cascade_qos/tiers/`**:
   - `tier0_index.py`: SQLite-backed `SemanticIndex` (`SentenceTransformerEmbedder`) and `ExactHashIndex` baseline.
-  - `tier1_gemini_decision.py` / `tier1_local_embed.py` / `tier1_laya.py`: Tier 1 intent classifiers and `tier1_cache.py` response cache.
-  - `tier2_llm.py`: `AgentController` and `DirectWeightReasoner` with multi-provider OpenAI-compatible/Anthropic/Gemini/Ollama backends.
+  - `tier1_gemini_decision.py` / `tier1_local_embed.py` / `tier1_laya.py` / `tier1_supervised.py`: Tier 1 intent classifiers, `SupervisedWeightRegressor`, `NonDecoupledLLMCascade`, and `tier1_cache.py` response cache.
+  - `backends.py`, `memory.py`, `reasoners.py`, `tier2_cache.py` (with `tier2_llm.py` re-export shim): `AgentController`, `DirectWeightReasoner`, `MemoryStore`, `Tier2LLMCache`, and multi-provider backends.
   - `validation.py`: Deterministic 6-check validator enforcing valid JSON, allowed MCDM strategy, known attribute keys, non-negative weights, simplex normalization, and concentration cap `theta(d)`.
-  - `cascade.py`: `CascadeController` orchestrating Tier 0, Tier 1, Tier 2, validation, and MCDM dispatch.
+  - `cascade.py`: `CascadeController` (`decide` and `decide_with_caches`) orchestrating Tier 0, Tier 1, Tier 2, validation, `PoolPerception` MCDM routing, and dispatch.
   - `rate_limit.py`: Thread-safe `RateLimiter` and exponential backoff for API calls.
 - **`src/cascade_qos/mcdm/`**: `weighted_sum.py`, `topsis.py`, Numba-accelerated `skyline.py`, and `dispatch.py` (`score_pool`).
-- **`src/cascade_qos/eval/`**: Selection regret, NDCG@k, weight MAE/cosine similarity, ECE, Brier score, bootstrap CIs (`metrics.py`), evaluation protocols (`protocols.py`), and drift simulation (`drift.py`).
-- **`src/cascade_qos/analysis/`**: Publication figures (`figures.py`, `stage_figures.py`) and CSV/LaTeX table generators (`tables.py`).
+- **`src/cascade_qos/eval/`**: 8D regret suite, locked-nadir `pareto_hypervolume`, raw-score `crc_threshold_raw`, `best_per_pool_oracle_utility`, Holm-Bonferroni, Cliff's delta, `build_no_query_untouched_table` (`metrics.py`), `stable.py`, `drift_eval.py`, `stress.py` (with `protocols.py` re-export shim), and `drift.py`.
+- **`src/cascade_qos/analysis/`**: Publication figures (`stage_figures.py`, `figures.py`) and CSV/LaTeX table generators (`tables.py`).
 
 ## Architecture Decision Records
+
+See [docs/DECISIONS.md](docs/DECISIONS.md) for `ADR-005`–`ADR-008` (family-disjoint 3-way split & OOD Hard slice, raw-score 1D CRC at $\alpha=0.05$, locked-nadir Pareto Hypervolume & 8D regret, and `CascadeController` unification + MCDM routing).
 
 ### ADR-001: Cache Intent Weights Instead of Service Identifiers
 
