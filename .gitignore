@@ -25,6 +25,7 @@ coverage.xml
 htmlcov/
 .worktrees/
 .superpowers/
+graphify-out/cache/
 
 # Reproducible Datasets & Runtime State
 /data/

@@ -26,18 +26,18 @@ def test_experiments_dry_run_smoke(tmp_path):
     assert r2.returncode == 0, r2.stderr
     assert sweep_csv.exists()
 
-    r3 = _run_exp("run_drift.py", "--dry-run", "--n-trials", "1", "--profile", "sudden", "--output-csv", str(drift_csv))
+    r3 = _run_exp("legacy/run_drift.py", "--dry-run", "--n-trials", "1", "--profile", "sudden", "--output-csv", str(drift_csv))
     assert r3.returncode == 0, r3.stderr
     assert drift_csv.exists()
 
-    r4 = _run_exp("run_stability.py", "--dry-run", "--n-repeats", "2", "--n-tasks", "2", "--output-csv", str(stab_csv))
+    r4 = _run_exp("legacy/run_stability.py", "--dry-run", "--n-repeats", "2", "--n-tasks", "2", "--output-csv", str(stab_csv))
     assert r4.returncode == 0, r4.stderr
     assert stab_csv.exists()
 
-    r5 = _run_exp("run_stress_tests.py", "--dry-run", "--output-dir", str(tmp_path / "runs"))
+    r5 = _run_exp("legacy/run_stress_tests.py", "--dry-run", "--output-dir", str(tmp_path / "runs"))
     assert r5.returncode == 0, r5.stderr
 
-    r6 = _run_exp("build_artifacts.py", "--allow-synthetic")
+    r6 = _run_exp("legacy/build_artifacts.py", "--allow-synthetic")
     assert r6.returncode == 0, r6.stderr
 
 
