@@ -47,8 +47,6 @@ flowchart LR
 
 ## Architecture Decision Records
 
-See [docs/DECISIONS.md](docs/DECISIONS.md) for `ADR-005`–`ADR-008` (family-disjoint 3-way split & OOD Hard slice, raw-score 1D CRC at $\alpha=0.05$, locked-nadir Pareto Hypervolume & 8D regret, and `CascadeController` unification + MCDM routing).
-
 ### ADR-001: Cache Intent Weights Instead of Service Identifiers
 
 - **Status:** Accepted

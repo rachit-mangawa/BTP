@@ -51,7 +51,6 @@ Following the Cookiecutter Data Science (CCDS) and Python ML research layout:
 │   ├── cache/                  # Persistent Tier 2 LLM response cache
 │   ├── tables/paper/           # CSV, LaTeX tables, and Wilcoxon significance JSON
 │   └── figures/paper/          # Generated 300 DPI PNG/PDF paper figures
-└── docs/                       # Implementation guide, runbook, and ADRs 005-008
 ```
 
 ## Getting Started
@@ -108,6 +107,4 @@ All held-out datasets and exported run logs enforce `is_synthetic_data=False`.
 ## Documentation & Architecture
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): Request flow, module boundaries, verification protocol, and `ADR-001`–`ADR-004`.
-- [docs/DECISIONS.md](docs/DECISIONS.md): Architecture Decision Records `ADR-005`–`ADR-008`.
-- [docs/IMPLEMENTATION_AND_REQUIREMENTS.md](docs/IMPLEMENTATION_AND_REQUIREMENTS.md): Full system requirements, runbook, and module breakdown.
 - [data/README.md](data/README.md) & [results/README.md](results/README.md): Data pipeline stages and output artifact conventions.
