@@ -169,6 +169,9 @@ def test_run_stage4_stress_dry_run(tmp_path):
     from pathlib import Path
 
     project_root = Path(__file__).resolve().parents[1]
+    if not (project_root / "data" / "raw" / "cloud_iaas" / "aws.json").exists():
+        import pytest
+        pytest.skip("Real Cloud IaaS data not present (gitignored in CI)")
     script_path = project_root / "scripts" / "06_eval_stress.py"
     runs_dir = tmp_path / "runs"
     proc = subprocess.run(

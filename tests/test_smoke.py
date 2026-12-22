@@ -15,9 +15,12 @@ def _run_exp(script_name: str, *args: str) -> subprocess.CompletedProcess:
 def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
     import json
     import pandas as pd
+    import pytest
     from cascade_qos.tiers.cascade import CascadeController
 
     assert hasattr(CascadeController, "decide_with_caches")
+    if not (PROJECT_ROOT / "data" / "raw" / "cloud_iaas" / "aws.json").exists():
+        pytest.skip("Real Cloud IaaS data not present (gitignored in CI)")
 
     runs_dir = tmp_path / "runs"
 
