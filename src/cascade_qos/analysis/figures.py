@@ -15,7 +15,6 @@ import seaborn as sns
 from cascade_qos.config import PricingConfig
 from cascade_qos.eval.metrics import (
     bootstrap_ci,
-    dollar_cost_per_1k,
     expected_calibration_error,
     tier_traffic_split,
 )

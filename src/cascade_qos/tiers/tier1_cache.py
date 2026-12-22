@@ -5,7 +5,7 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Sequence, Tuple
 
 from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
 from cascade_qos.types import System1Proposal

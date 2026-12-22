@@ -45,7 +45,7 @@ from cascade_qos.tiers.tier0_index import ExactHashIndex, SemanticIndex, Sentenc
 from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
 from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
 from cascade_qos.tiers.tier2_cache import Tier2LLMCache
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
+from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
 METHODS_ORDER: Tuple[str, ...] = (
     "agent_full_t2",

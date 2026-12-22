@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import tempfile
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
@@ -33,7 +32,7 @@ from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
 from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
 from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES, LocalEmbeddingTier1
 from cascade_qos.tiers.tier2_cache import Tier2LLMCache
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
+from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
 
 class _CachedEmbedder:

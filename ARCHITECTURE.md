@@ -29,13 +29,13 @@ flowchart LR
 - **`src/cascade_qos/tiers/`**:
   - `tier0_index.py`: SQLite-backed `SemanticIndex` (`SentenceTransformerEmbedder`) and `ExactHashIndex` baseline.
   - `tier1_gemini_decision.py` / `tier1_local_embed.py` / `tier1_laya.py` / `tier1_supervised.py`: Tier 1 intent classifiers, `SupervisedWeightRegressor`, `NonDecoupledLLMCascade`, and `tier1_cache.py` response cache.
-  - `backends.py`, `memory.py`, `reasoners.py`, `tier2_cache.py` (with `tier2_llm.py` re-export shim): `AgentController`, `DirectWeightReasoner`, `MemoryStore`, `Tier2LLMCache`, and multi-provider backends.
+  - `backends.py`, `memory.py`, `reasoners.py`, `tier2_cache.py`: `AgentController`, `DirectWeightReasoner`, `MemoryStore`, `Tier2LLMCache`, and multi-provider backends.
   - `validation.py`: Deterministic 6-check validator enforcing valid JSON, allowed MCDM strategy, known attribute keys, non-negative weights, simplex normalization, and concentration cap `theta(d)`.
   - `cascade.py`: `CascadeController` (`decide` and `decide_with_caches`) orchestrating Tier 0, Tier 1, Tier 2, validation, `PoolPerception` MCDM routing, and dispatch.
   - `rate_limit.py`: Thread-safe `RateLimiter` and exponential backoff for API calls.
 - **`src/cascade_qos/mcdm/`**: `weighted_sum.py`, `topsis.py`, Numba-accelerated `skyline.py`, and `dispatch.py` (`score_pool`).
-- **`src/cascade_qos/eval/`**: 8D regret suite, locked-nadir `pareto_hypervolume`, raw-score `crc_threshold_raw`, `best_per_pool_oracle_utility`, Holm-Bonferroni, Cliff's delta, `build_no_query_untouched_table` (`metrics.py`), `stable.py`, `drift_eval.py`, `stress.py` (with `protocols.py` re-export shim), and `drift.py`.
-- **`src/cascade_qos/analysis/`**: Publication figures (`stage_figures.py`, `figures.py`) and CSV/LaTeX table generators (`tables.py`).
+- **`src/cascade_qos/eval/`**: 8D regret suite, locked-nadir `pareto_hypervolume`, raw-score `crc_threshold_raw`, `best_per_pool_oracle_utility`, Holm-Bonferroni, Cliff's delta, `build_no_query_untouched_table` (`metrics.py`), `stable.py`, `drift_eval.py`, `stress.py`, and `drift.py`.
+- **`src/cascade_qos/analysis/`**: Publication figures (`stage_figures.py` CLI/re-export entrypoint, `stage_plots.py`, `paper_figures.py`, `figures.py`) and CSV/LaTeX table generators (`paper_tables.py`, `tables.py`).
 
 ## Architecture Decision Records
 

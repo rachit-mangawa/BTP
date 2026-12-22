@@ -245,7 +245,7 @@ def run_threshold_grid_protocol(
                 confidence_threshold=float(conf_t),
             )
             regs, tiers, p_toks, c_toks = [], [], [], []
-            for pass_i in range(2):
+            for _ in range(2):
                 for pi in range(n_pools):
                     pool = CandidatePool(sample_candidate_pool(normalized_df, n=pool_size, seed=seed + pi), attribute_cols)
                     for _, desc, ref_w in tasks:

@@ -21,7 +21,7 @@ from cascade_qos.eval.stress import run_stability_protocol
 from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
 from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
 from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
+from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
 
 def _mean_pairwise_l1(weights_list: List[Dict[str, float]], attrs: List[str]) -> float:

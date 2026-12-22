@@ -331,7 +331,7 @@ def plot_paper_fig2a_pareto_cost_accuracy(
     x_items.append((t2_cost, f"${t2_cost:.3f}", "#CC3311", False))
     y_items.append((t2_hard, f"{t2_hard:.1f}%", "#CC3311", False))
 
-    ours_c, ours_h, _, _ = pts["mixed_llm_reasoner"]
+    ours_c, _, _, _ = pts["mixed_llm_reasoner"]
     ax.text(
         0.025,
         75.5,

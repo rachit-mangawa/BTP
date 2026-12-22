@@ -6,7 +6,7 @@ import numpy as np
 
 from cascade_qos.data.tasks import CLOUD_IAAS_LOOKUP_TABLE, CLOUD_IAAS_TASK_PROFILES
 from cascade_qos.tiers.tier0_index import SentenceTransformerEmbedder
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, Embedder, System1Model, System1Proposal
+from cascade_qos.types import Embedder, System1Proposal
 
 DEFAULT_CLOUD_IAAS_ARCHETYPES: Dict[str, Dict[str, Any]] = {
     p.key: {

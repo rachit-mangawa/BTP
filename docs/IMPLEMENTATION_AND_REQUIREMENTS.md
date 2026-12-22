@@ -33,9 +33,10 @@
   4. **MCDM Dispatch (`score_pool`):** Routes pools via `select_mcdm_strategy` (`weighted_sum`, `topsis`, or `skyline_then_topsis`) using `PoolPerception` (`outlier_fraction`, `conflict_score`) and measures actual `time.perf_counter()` latency.
 
 ### B. Modularized Codebase (`src/cascade_qos/`)
-- **`eval/` split:** Monolithic `protocols.py` (947 lines) decomposed into `eval/stable.py`, `eval/drift_eval.py`, and `eval/stress.py` (plus `inject_correlated_missingness` for block/provider column outages), with `eval/protocols.py` preserved as a re-export shim.
-- **`tiers/` split:** Monolithic `tier2_llm.py` (1,112 lines) decomposed into `tiers/backends.py`, `tiers/memory.py`, `tiers/reasoners.py`, and `tiers/tier2_cache.py`, with `tiers/tier2_llm.py` preserved as a re-export shim.
-- **Legacy QWS isolation:** `run_stable.py` and `run_sweep.py` moved to `experiments/legacy/`; unused `sweep:` config pruned from `config.yaml`.
+- **`eval/` split:** Monolithic `protocols.py` (947 lines) decomposed into `eval/stable.py`, `eval/drift_eval.py`, and `eval/stress.py` (plus `inject_correlated_missingness` for block/provider column outages).
+- **`tiers/` split:** Monolithic `tier2_llm.py` (1,112 lines) decomposed into `tiers/backends.py`, `tiers/memory.py`, `tiers/reasoners.py`, and `tiers/tier2_cache.py`.
+- **`analysis/` split:** Monolithic `stage_figures.py` decomposed into `analysis/stage_plots.py`, `analysis/paper_figures.py`, and `analysis/paper_tables.py`, with `analysis/stage_figures.py` preserved as the CLI and public re-export entrypoint.
+- **`experiments/` & legacy isolation:** Shared Stage 4 helpers extracted to `experiments/_stage4_common.py`; legacy QWS-only scripts (`build_artifacts.py`, `run_drift.py`, `run_stability.py`, `run_stable.py`, `run_stress_tests.py`, `run_sweep.py`) archived under `experiments/legacy/`, and unused `sweep:` config pruned from `config.yaml`.
 
 ### C. Family-Disjoint Benchmark, Raw-Score CRC & Baselines
 - **`CLOUD_IAAS_SPLITS` (`src/cascade_qos/data/cloud_iaas_splits.py`, `tasks.py`):** `125` unique intent families (`375` strings) with analytically derived simplex weights. `20` OOD Hard tasks (`is_ood=True`) reside strictly in `"test"` and are LP-verified to lie outside the convex hull of the 6 seen archetypes.
@@ -51,8 +52,8 @@
 - **Reproducibility & Stress Runners:** Added `experiments/run_stage4_stress.py`, `experiments/run_stage4_wsdream2_drift.py`, and `experiments/run_stage4_stability.py`.
 
 ### E. Test Suite (`tests/`)
-Reorganized into 8 focused modules + `conftest.py` (`54` tests total, **54 passed, 0 skipped, 0 warnings**):
-- `test_data.py` (`12`), `test_mcdm.py` (`4`), `test_tiers.py` (`10`), `test_cascade.py` (`7`), `test_eval.py` (`11`), `test_stress_and_drift.py` (`4`), `test_figures.py` (`4`), `test_smoke.py` (`2`).
+Reorganized into 8 focused modules + `conftest.py` (`55` tests total, **55 passed, 0 skipped, 0 warnings**):
+- `test_data.py` (`12`), `test_mcdm.py` (`4`), `test_tiers.py` (`11`), `test_cascade.py` (`7`), `test_eval.py` (`11`), `test_stress_and_drift.py` (`4`), `test_figures.py` (`4`), `test_smoke.py` (`2`).
 
 ---
 
@@ -63,7 +64,7 @@ Run all commands from the worktree root (`.worktrees/research-grade-cascade-qos`
 | Command | Purpose |
 | :--- | :--- |
 | `uv run python experiments/prepare_data.py` | Download and verify real Cloud IaaS, WS-DREAM 2, and QWS datasets |
-| `uv run pytest -q` | Run full 54-test suite (offline, 0 warnings, 0 skips) |
+| `uv run pytest -q` | Run full 55-test suite (offline, 0 warnings, 0 skips) |
 | `uv run python experiments/run_stage4_tuning.py --dry-run` | Verify `Train`-CV + raw-score 1D CRC tuning offline |
 | `uv run python experiments/run_stage4_tuning.py` | Run live Stage 4 calibration and lock `stage4_locked_params.json` |
 | `uv run python experiments/run_stage4_cascade_test.py` | Run live 50-family held-out test, OOD Hard slice, and baselines |

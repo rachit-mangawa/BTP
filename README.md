@@ -24,7 +24,7 @@
 
 | Command | Purpose |
 |---------|---------|
-| `uv run pytest -q` | Run full unit, integration, and `--dry-run` smoke suite (`tests/`, 54 tests) |
+| `uv run pytest -q` | Run full unit, integration, and `--dry-run` smoke suite (`tests/`, 55 tests) |
 | `uv run python experiments/prepare_data.py` | Download and normalize Cloud IaaS, WS-DREAM 2, and QWS datasets |
 | `uv run python experiments/run_stage1_diagnostics.py` | Evaluate local embedding and MCDM gate baselines (Stage 1) |
 | `uv run python experiments/run_stage2_decision_only.py` | Evaluate standalone Tier 1 `gemini-decision-1` (Stage 2) |
@@ -51,8 +51,8 @@ All experiment scripts accept `--config path/to/config.yaml` (default: [config.y
 │   ├── tiers/                  # Tier 0 SemanticIndex, Tier 1 & supervised/non-decoupled baselines, split Tier 2 modules (`backends.py`, `memory.py`, `reasoners.py`, `tier2_cache.py`), validator, `CascadeController`
 │   ├── mcdm/                   # weighted_sum, topsis, skyline (Numba-accelerated), and dispatcher
 │   ├── eval/                   # 8D regret, Pareto Hypervolume, raw-score CRC (`metrics.py`), `stable.py`, `drift_eval.py`, `stress.py`
-│   └── analysis/               # Publication figures (`stage_figures.py`, `figures.py`) and LaTeX tables
-├── experiments/                # Stage 1-4 runners, stress/drift/stability scripts, data prep, `legacy/`
+│   └── analysis/               # Publication figures (`stage_figures.py`, `stage_plots.py`, `paper_figures.py`, `figures.py`) and LaTeX tables (`paper_tables.py`, `tables.py`)
+├── experiments/                # Stage 1-4 runners, shared Stage 4 helpers (`_stage4_common.py`), stress/drift/stability scripts, data prep, `legacy/`
 ├── tests/                      # 8 focused test modules (`test_data`, `test_mcdm`, `test_tiers`, `test_cascade`, `test_eval`, `test_stress_and_drift`, `test_figures`, `test_smoke`)
 ├── docs/                       # Implementation guide, requirements, runbook, research audit, specs, plans, and ADRs 005-008
 ├── results/
