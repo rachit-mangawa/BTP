@@ -67,7 +67,7 @@ def main() -> int:
     parser.add_argument("--n-pools", type=int, default=None)
     parser.add_argument("--n-stream-seeds", type=int, default=5)
     parser.add_argument("--runs-dir", type=str, default=None)
-    parser.add_argument("--tables-dir", type=str, default="results/tables/paper")
+    parser.add_argument("--tables-dir", type=str, default="results/tables")
     parser.add_argument("--locked-params", default="results/runs/stage4_locked_params.json")
     parser.add_argument("--t1-cache", default="results/cache/tier1_decision_cache.jsonl")
     parser.add_argument("--t2-cache", default="results/cache/tier2_llm_cache.jsonl")

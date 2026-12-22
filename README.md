@@ -49,8 +49,8 @@ Following the Cookiecutter Data Science (CCDS) and Python ML research layout:
 ├── results/                    # Generated run logs, caches, tables, and figures (see results/README.md)
 │   ├── runs/                   # Per-query CSVs, locked calibration JSONs, summaries
 │   ├── cache/                  # Persistent Tier 2 LLM response cache
-│   ├── tables/paper/           # CSV, LaTeX tables, and Wilcoxon significance JSON
-│   └── figures/paper/          # Generated 300 DPI PNG/PDF paper figures
+│   ├── tables/                 # CSV, LaTeX tables, and Wilcoxon significance JSON
+│   └── figures/                # Generated 300 DPI PNG/PDF paper figures
 ```
 
 ## Getting Started

@@ -52,7 +52,7 @@ def main() -> int:
     smoke_dir = (PROJECT_ROOT / args.smoke_dir).resolve()
     runs_dir = smoke_dir / "runs"
     cache_dir = smoke_dir / "cache"
-    tables_dir = smoke_dir / "tables" / "paper"
+    tables_dir = smoke_dir / "tables"
     if smoke_dir.exists() and not args.keep_existing:
         shutil.rmtree(smoke_dir)
     for d in (runs_dir, cache_dir, tables_dir):

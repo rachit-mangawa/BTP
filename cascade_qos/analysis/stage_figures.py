@@ -101,8 +101,8 @@ __all__ = [
 
 def build_stage_artifacts(
     runs_dir: Path | str = "results/runs",
-    figures_dir: Path | str = "results/figures/stages",
-    tables_dir: Path | str = "results/tables/stages",
+    figures_dir: Path | str = "results/figures",
+    tables_dir: Path | str = "results/tables",
     dpi: int = 300,
 ) -> Tuple[List[Path], List[Path]]:
     r_dir = Path(runs_dir)
@@ -151,8 +151,8 @@ def build_stage_artifacts(
 
 def build_paper_artifacts(
     runs_dir: Path | str = "results/runs",
-    figures_dir: Path | str = "results/figures/paper",
-    tables_dir: Path | str = "results/tables/paper",
+    figures_dir: Path | str = "results/figures",
+    tables_dir: Path | str = "results/tables",
     dpi: int = 300,
 ) -> Tuple[List[Path], List[Path]]:
     r_dir, f_dir, t_dir = Path(runs_dir), Path(figures_dir), Path(tables_dir)
@@ -241,10 +241,10 @@ def build_paper_artifacts(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build Stage 1-4 and Paper figures and tables.")
     parser.add_argument("--runs-dir", default="results/runs")
-    parser.add_argument("--figures-dir", default="results/figures/stages")
-    parser.add_argument("--tables-dir", default="results/tables/stages")
-    parser.add_argument("--paper-figures-dir", default="results/figures/paper")
-    parser.add_argument("--paper-tables-dir", default="results/tables/paper")
+    parser.add_argument("--figures-dir", default="results/figures")
+    parser.add_argument("--tables-dir", default="results/tables")
+    parser.add_argument("--paper-figures-dir", default="results/figures")
+    parser.add_argument("--paper-tables-dir", default="results/tables")
     parser.add_argument("--dpi", type=int, default=300)
     args = parser.parse_args()
 
