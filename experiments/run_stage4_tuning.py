@@ -14,8 +14,8 @@ from sklearn.isotonic import IsotonicRegression
 from tabulate import tabulate
 
 from _dry_run import DryRunEmbedder, DryRunSystem1
+from _stage4_common import build_t1_cloud_model, load_validated_cloud_iaas_pools, t2_cost_usd
 from cascade_qos.config import load_config
-from cascade_qos.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
 from cascade_qos.data.tasks import CLOUD_IAAS_SPLITS, CLOUD_IAAS_TASK_PROFILE_BY_KEY
 from cascade_qos.eval.metrics import (
     binary_expected_calibration_error,
@@ -27,10 +27,8 @@ from cascade_qos.eval.metrics import (
 )
 from cascade_qos.mcdm.dispatch import score_pool
 from cascade_qos.tiers.cascade import CascadeController, compute_pool_perception, select_mcdm_strategy
-from cascade_qos.tiers.rate_limit import RateLimiter
 from cascade_qos.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
 from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
-from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
 from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
 from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
 from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES, LocalEmbeddingTier1
@@ -70,13 +68,6 @@ def _task_queries(tasks: Sequence[Any]) -> List[Tuple[str, str, Any]]:
     return queries
 
 
-def _t2_cost_usd(in_tok: int, out_tok: int, cfg_pricing: Any, model_name: str) -> float:
-    m_price = cfg_pricing.models.get(model_name, {})
-    in_rate = float(m_price.get("input_per_1m_usd", cfg_pricing.default_input_per_1m_usd))
-    out_rate = float(m_price.get("output_per_1m_usd", cfg_pricing.default_output_per_1m_usd))
-    return (in_tok / 1e6) * in_rate + (out_tok / 1e6) * out_rate
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Stage 4 Calibration-Split Tuning (first 10 pools).")
     parser.add_argument("--config", default="config.yaml")
@@ -92,13 +83,14 @@ def main() -> int:
     pool_size = cfg.cloud_iaas.pool_size
     n_pools = args.n_pools if args.n_pools is not None else (2 if args.dry_run else 10)
 
-    norm_df, is_synth = load_cloud_iaas_normalized(cfg.paths.data_dir)
-    if is_synth:
-        raise RuntimeError("Refusing to run Stage 4 tuning on synthetic data")
-
-    cal_pools: List[CandidatePool] = [
-        sample_cloud_iaas_pool(norm_df, n=pool_size, seed=base_seed + i) for i in range(n_pools)
-    ]
+    _, cal_pools = load_validated_cloud_iaas_pools(
+        cfg.paths.data_dir,
+        pool_size=pool_size,
+        base_seed=base_seed,
+        n_pools=n_pools,
+        seed_offset=0,
+        caller_name="Stage 4 tuning",
+    )
 
     archetypes = cfg.cloud_iaas.cloud_iaas_archetypes or DEFAULT_CLOUD_IAAS_ARCHETYPES
     attrs = CLOUD_IAAS_ATTRIBUTE_COLUMNS
@@ -129,19 +121,7 @@ def main() -> int:
             raw_embedder = SentenceTransformerEmbedder(cfg.cascade.embedder_model)
             raw_embedder.warmup()
             embedder = _CachedEmbedder(raw_embedder)
-            t1_rl = RateLimiter(cfg.rate_limit.tier1_min_interval_s)
-            t1_model = GeminiDecisionModel(
-                model_id=cfg.cascade.gemini_decision_model,
-                api_version=cfg.cascade.gemini_decision_api_version,
-                api_key_env=cfg.cascade.gemini_decision_api_key_env,
-                mode="choice",
-                confidence_agg="mean",
-                qos_archetypes=archetypes,
-                rate_limiter=t1_rl,
-                max_retries=cfg.rate_limit.max_retries,
-                backoff_base_s=cfg.rate_limit.backoff_base_s,
-                backoff_max_s=cfg.rate_limit.backoff_max_s,
-            )
+            t1_model = build_t1_cloud_model(cfg, archetypes)
             t1_cache = Tier1DecisionCache(args.t1_cache)
             t2_backend = build_backend_from_config(cfg.llm, rate_limit=cfg.rate_limit)
             t2_cache = Tier2LLMCache(args.t2_cache)
@@ -308,7 +288,7 @@ def main() -> int:
                             cost = t1_unit_cost
                         elif dec.tier == "llm":
                             cold_t2_calls += 1
-                            cost = t1_unit_cost + _t2_cost_usd(
+                            cost = t1_unit_cost + t2_cost_usd(
                                 dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model
                             )
                         else:
@@ -350,7 +330,7 @@ def main() -> int:
                         elif dec.tier == "decision":
                             cost = t1_unit_cost
                         else:
-                            cost = t1_unit_cost + _t2_cost_usd(
+                            cost = t1_unit_cost + t2_cost_usd(
                                 dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model
                             )
                         warm_tiers.append(dec.tier)
@@ -493,7 +473,7 @@ def main() -> int:
                     )
                     reg = regret(pool.df, dec.ranking, task.weights, attrs)
                     cost = (
-                        _t2_cost_usd(dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model)
+                        t2_cost_usd(dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model)
                         if dec.tier == "llm"
                         else 0.0
                     )
@@ -519,7 +499,7 @@ def main() -> int:
                     )
                     reg = regret(pool.df, dec.ranking, task.weights, attrs)
                     cost = (
-                        _t2_cost_usd(dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model)
+                        t2_cost_usd(dec.prompt_tokens, dec.completion_tokens, cfg.pricing, cfg.llm.model)
                         if dec.tier == "llm"
                         else 0.0
                     )

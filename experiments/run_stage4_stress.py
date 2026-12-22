@@ -13,18 +13,17 @@ import numpy as np
 import pandas as pd
 
 from _dry_run import DryRunEmbedder, DryRunSystem1
+from _stage4_common import build_t1_cloud_model, decision_cost_per_1k, load_validated_cloud_iaas_pools
 from cascade_qos.config import load_config
-from cascade_qos.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
+from cascade_qos.data.cloud_iaas import sample_cloud_iaas_pool
 from cascade_qos.data.preprocessing import impute_missing, inject_missingness, sample_candidate_pool
 from cascade_qos.data.tasks import CLOUD_IAAS_TASK_PROFILE_BY_KEY, CLOUD_IAAS_TASKS
 from cascade_qos.eval.metrics import compute_regret_vector, regret
 from cascade_qos.eval.stress import inject_correlated_missingness
 from cascade_qos.mcdm.dispatch import score_pool
 from cascade_qos.tiers.cascade import CascadeController
-from cascade_qos.tiers.rate_limit import RateLimiter
 from cascade_qos.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
 from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
-from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
 from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
 from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
 from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
@@ -34,21 +33,6 @@ from run_stage3_indexer_decision import CLOUD_IAAS_PARAPHRASES
 
 SCALABILITY_POOL_SIZES: Tuple[int, ...] = (25, 100, 500, 2507)
 DEFAULT_SLA_LATENCY_MS: float = 200.0
-
-
-def _t2_cost_usd(in_tok: int, out_tok: int, cfg_pricing: Any, model_name: str) -> float:
-    m_price = cfg_pricing.models.get(model_name, {})
-    in_rate = float(m_price.get("input_per_1m_usd", cfg_pricing.default_input_per_1m_usd))
-    out_rate = float(m_price.get("output_per_1m_usd", cfg_pricing.default_output_per_1m_usd))
-    return (in_tok / 1e6) * in_rate + (out_tok / 1e6) * out_rate
-
-
-def _decision_cost_per_1k(dec: Any, cfg_pricing: Any, model_name: str) -> float:
-    if dec.tier == "index":
-        return 0.0
-    if dec.tier in ("decision", "local_embed", "laya"):
-        return float(cfg_pricing.tier1_per_1k_calls_usd)
-    return _t2_cost_usd(dec.prompt_tokens, dec.completion_tokens, cfg_pricing, model_name) * 1000.0
 
 
 def _load_locked_thresholds(locked_path: Path, cfg: Any) -> Tuple[float, float]:
@@ -115,7 +99,7 @@ def run_stage4_scalability(
                 )
                 cas_r = regret(pool.df, dec.ranking, ref_w, attrs)
                 lat_ms = dec.latency_seconds * 1000.0
-                cost_1k = _decision_cost_per_1k(dec, cfg.pricing, cfg.llm.model)
+                cost_1k = decision_cost_per_1k(dec, cfg.pricing, cfg.llm.model)
                 rvec = compute_regret_vector(cas_r, cost_1k, 0.0, lat_ms, DEFAULT_SLA_LATENCY_MS)
                 rows.append({
                     "pool_size": int(ps),
@@ -188,7 +172,7 @@ def run_stage4_missingness(
                 )
                 r_val = regret(clean_pool.df, dec.ranking, ref_w, attrs)
                 lat_ms = dec.latency_seconds * 1000.0
-                cost_1k = _decision_cost_per_1k(dec, cfg.pricing, cfg.llm.model)
+                cost_1k = decision_cost_per_1k(dec, cfg.pricing, cfg.llm.model)
                 rvec = compute_regret_vector(
                     r_val,
                     cost_1k,
@@ -279,7 +263,7 @@ def run_stage4_online_stream(
 
         r_val = regret(pool.df, dec.ranking, ref_w, attrs)
         lat_ms = dec.latency_seconds * 1000.0
-        cost_1k = _decision_cost_per_1k(dec, cfg.pricing, cfg.llm.model)
+        cost_1k = decision_cost_per_1k(dec, cfg.pricing, cfg.llm.model)
         req_cost = cost_1k / 1000.0
         cum_cas_cost += req_cost
         cum_llm_cost += max(baseline_call_cost, req_cost)
@@ -322,9 +306,13 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    norm_df, is_synth = load_cloud_iaas_normalized(cfg.paths.data_dir)
-    if is_synth:
-        raise RuntimeError("Refusing to run Stage 4 stress tests on synthetic data")
+    norm_df, _ = load_validated_cloud_iaas_pools(
+        cfg.paths.data_dir,
+        pool_size=cfg.cloud_iaas.pool_size,
+        base_seed=cfg.cloud_iaas.seed,
+        n_pools=0,
+        caller_name="Stage 4 stress tests",
+    )
 
     tau_t0, tau_t1 = _load_locked_thresholds(Path(args.locked_params), cfg)
     allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
@@ -356,18 +344,7 @@ def main() -> int:
         else:
             embedder = SentenceTransformerEmbedder(cfg.cascade.embedder_model)
             embedder.warmup()
-            t1_model = GeminiDecisionModel(
-                model_id=cfg.cascade.gemini_decision_model,
-                api_version=cfg.cascade.gemini_decision_api_version,
-                api_key_env=cfg.cascade.gemini_decision_api_key_env,
-                mode="choice",
-                confidence_agg="mean",
-                qos_archetypes=archetypes,
-                rate_limiter=RateLimiter(cfg.rate_limit.tier1_min_interval_s),
-                max_retries=cfg.rate_limit.max_retries,
-                backoff_base_s=cfg.rate_limit.backoff_base_s,
-                backoff_max_s=cfg.rate_limit.backoff_max_s,
-            )
+            t1_model = build_t1_cloud_model(cfg, archetypes)
             t1_cache = Tier1DecisionCache(args.t1_cache)
             t2_backend = build_backend_from_config(cfg.llm, rate_limit=cfg.rate_limit)
             t2_cache = Tier2LLMCache(args.t2_cache)

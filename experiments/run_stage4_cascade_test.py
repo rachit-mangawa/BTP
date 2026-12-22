@@ -5,46 +5,45 @@ import argparse
 import dataclasses
 import json
 import tempfile
-import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-from scipy.stats import wilcoxon
 from tabulate import tabulate
 
 from _dry_run import DryRunEmbedder, DryRunSystem1
+from _stage4_common import (
+    build_sweep_rows,
+    build_t1_cloud_model,
+    calibration_bins,
+    compute_family_clustered_significance,
+    evaluate_model_pair,
+    is_valid_simplex,
+    load_validated_cloud_iaas_pools,
+    parse_csv_arg,
+    summarize_df_metrics,
+    t2_cost_usd,
+)
 from cascade_qos.analysis.stage_figures import export_no_query_untouched_table
 from cascade_qos.config import load_config
-from cascade_qos.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
 from cascade_qos.data.tasks import CLOUD_IAAS_SPLITS, CLOUD_IAAS_TASK_PROFILE_BY_KEY
 from cascade_qos.eval.metrics import (
     DEFAULT_LOCKED_NADIR,
     best_per_pool_oracle_utility,
     binary_expected_calibration_error,
     brier_score,
-    cliffs_delta,
-    composite_regret_profiles,
-    compute_regret_vector,
-    holm_bonferroni,
     latency_p50_p95_p99,
     ndcg_at_k,
-    pareto_hypervolume,
-    warm_t0_hit_rate,
     weight_cosine_similarity,
     weight_mae,
 )
 from cascade_qos.mcdm.dispatch import score_pool
+from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
 from cascade_qos.tiers.cascade import CascadeController, compute_pool_perception, select_mcdm_strategy
-from cascade_qos.tiers.rate_limit import RateLimiter
 from cascade_qos.tiers.tier0_index import ExactHashIndex, SemanticIndex, SentenceTransformerEmbedder
 from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
-from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
-from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES, LocalEmbeddingTier1
-from cascade_qos.tiers.tier1_supervised import NonDecoupledLLMCascade, SupervisedWeightRegressor
-from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
-from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
+from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
 from cascade_qos.tiers.tier2_cache import Tier2LLMCache
 from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
 
@@ -59,510 +58,6 @@ METHODS_ORDER: Tuple[str, ...] = (
     "margin_router_t0_t2",
     "cascade_local_t1_t2",
 )
-
-
-def _t2_cost_usd(in_tok: int, out_tok: int, cfg_pricing: Any, model_name: str) -> float:
-    m_price = cfg_pricing.models.get(model_name, {})
-    in_rate = float(m_price.get("input_per_1m_usd", cfg_pricing.default_input_per_1m_usd))
-    out_rate = float(m_price.get("output_per_1m_usd", cfg_pricing.default_output_per_1m_usd))
-    return (in_tok / 1e6) * in_rate + (out_tok / 1e6) * out_rate
-
-
-def _is_valid_simplex(weights: Dict[str, float], attrs: Tuple[str, ...]) -> bool:
-    if set(weights.keys()) != set(attrs):
-        return False
-    vals = list(weights.values())
-    return all(np.isfinite(v) and v >= 0.0 for v in vals) and abs(sum(vals) - 1.0) < 1e-5
-
-
-def _safe_wilcoxon_p(x: np.ndarray, y: np.ndarray) -> float:
-    diff = x - y
-    if len(diff) < 2 or np.all(np.abs(diff) < 1e-12):
-        return 1.0
-    try:
-        res = wilcoxon(x, y, zero_method="wilcox", alternative="two-sided")
-        p = float(res.pvalue)
-        return 1.0 if np.isnan(p) else p
-    except ValueError:
-        return 1.0
-
-
-def _calibration_bins(
-    pred_acc: np.ndarray,
-    emp_acc: np.ndarray,
-    n_bins: int = 10,
-) -> List[Dict[str, Any]]:
-    edges = np.linspace(0.0, 1.0, n_bins + 1)
-    bins: List[Dict[str, Any]] = []
-    for i in range(n_bins):
-        lo, hi = float(edges[i]), float(edges[i + 1])
-        mask = (pred_acc >= lo) & (pred_acc <= hi if i == n_bins - 1 else pred_acc < hi)
-        cnt = int(mask.sum())
-        if cnt > 0:
-            bins.append(
-                {
-                    "bin_center": float(0.5 * (lo + hi)),
-                    "pred_acc": float(pred_acc[mask].mean()),
-                    "emp_acc": float(emp_acc[mask].mean()),
-                    "count": cnt,
-                }
-            )
-    return bins
-
-
-def _parse_csv_arg(raw: Optional[str], default_val: str) -> List[str]:
-    if raw is None or not raw.strip():
-        return [default_val]
-    items = [item.strip() for item in raw.split(",") if item.strip()]
-    return items if items else [default_val]
-
-
-def _evaluate_model_pair(
-    *,
-    cfg: Any,
-    args: argparse.Namespace,
-    tmp_dir: Path,
-    t2_model_name: str,
-    emb_model_name: str,
-    embedder: Any,
-    t1_cloud: Any,
-    t2_backend: Any,
-    small_backend: Any,
-    small_model_name: str,
-    t1_cache: Tier1DecisionCache,
-    t2_cache: Tier2LLMCache,
-    test_pools: Sequence[CandidatePool],
-    tasks_list: Sequence[Any],
-    base_queries: Sequence[Tuple[str, str, Any]],
-    archetypes: Dict[str, Dict[str, Any]],
-    seen_archetypes: Dict[str, Dict[str, Any]],
-    attrs: Tuple[str, ...],
-    tool_menu: Tuple[str, ...],
-    s_hash: str,
-    tau_t0: float,
-    tau_t1: float,
-    tau_write: float,
-    tau_margin: float,
-    tau_cost_matched: float,
-    allow_t2_wb: bool,
-    n_stream_seeds: int,
-    base_seed: int,
-    oracle_u_cache: Dict[Tuple[int, str], float],
-    ref_series_cache: Dict[Tuple[int, str], pd.Series],
-    op_u_cache: Dict[Tuple[int, str, str], float],
-) -> Tuple[pd.DataFrame, Dict[str, Dict[str, Any]]]:
-    t1_local = LocalEmbeddingTier1(
-        embedder=embedder,
-        archetypes=archetypes,
-        mode="nearest",
-        confidence_signal="margin",
-    )
-    t1_local.warmup()
-
-    t1_supervised = SupervisedWeightRegressor(
-        embedder=embedder,
-        train_tasks=CLOUD_IAAS_SPLITS["train"],
-        attribute_cols=attrs,
-        model_type="ridge",
-    )
-    t1_supervised.warmup()
-
-    tag = f"{t2_model_name}__{emb_model_name}".replace("/", "_").replace(":", "_")
-    t2_ctrl = AgentController(
-        backend=t2_backend,
-        attribute_cols=attrs,
-        memory_path=tmp_dir / f"memory_{tag}.jsonl" if args.dry_run else cfg.cloud_iaas.cloud_iaas_memory_path,
-        tool_menu=tool_menu,
-        k_memory=cfg.agent.k_memory,
-        reasoning_strategy=DirectWeightReasoner(archetypes=seen_archetypes),
-    )
-    t2_direct_ctrl = AgentController(
-        backend=t2_backend,
-        attribute_cols=attrs,
-        memory_path=tmp_dir / f"memory_direct_{tag}.jsonl",
-        tool_menu=tool_menu,
-        k_memory=cfg.agent.k_memory,
-        reasoning_strategy=DirectWeightReasoner(archetypes=None),
-    )
-    non_decoupled = NonDecoupledLLMCascade(
-        small_backend=small_backend,
-        large_backend=t2_backend,
-        attribute_cols=attrs,
-        tool_menu=tool_menu,
-        confidence_threshold=tau_t1,
-        max_parse_retries=1,
-        small_model_name=small_model_name,
-        large_model_name=t2_model_name,
-        temperature=cfg.llm.temperature,
-        use_cache=True,
-    )
-    t1_unit_cost = cfg.pricing.tier1_per_1k_calls_usd / 1000.0
-
-    def _ref_series(pool: CandidatePool, pool_seed: int, task: Any) -> pd.Series:
-        key = (pool_seed, task.task_key)
-        if key not in ref_series_cache:
-            ref_vec = pool.df.loc[:, list(attrs)].to_numpy(dtype=float) @ np.array(
-                [task.weights[c] for c in attrs], dtype=float
-            )
-            ref_series_cache[key] = pd.Series(ref_vec, index=pool.df.index)
-        return ref_series_cache[key]
-
-    def _oracle_u(pool: CandidatePool, pool_seed: int, task: Any) -> float:
-        key = (pool_seed, task.task_key)
-        if key not in oracle_u_cache:
-            oracle_u_cache[key] = best_per_pool_oracle_utility(pool, task.weights, attrs)
-        return oracle_u_cache[key]
-
-    def _operator_u(pool: CandidatePool, pool_seed: int, task: Any, strategy: str, ref_s: pd.Series) -> float:
-        key = (pool_seed, task.task_key, strategy)
-        if key not in op_u_cache:
-            op_scores = score_pool(pool, task.weights, strategy)
-            op_top = op_scores.sort_values(ascending=False).index[0]
-            op_u_cache[key] = float(ref_s.loc[op_top])
-        return op_u_cache[key]
-
-    rows: List[Dict[str, Any]] = []
-
-    def _record(
-        method: str,
-        pass_kind: str,
-        q_kind: str,
-        task: Any,
-        pool: CandidatePool,
-        pool_seed: int,
-        stream_seed: int,
-        weights: Dict[str, float],
-        tier_used: str,
-        lat_ms: float,
-        c_t1: float,
-        c_t2: float,
-        fallback_triggered: bool = False,
-        *,
-        strategy: str = "weighted_sum",
-        prompt_tokens: int = 0,
-        completion_tokens: int = 0,
-        ranking: Optional[pd.Series] = None,
-    ) -> None:
-        scores = ranking if ranking is not None else score_pool(pool, weights, strategy)
-        ref_s = _ref_series(pool, pool_seed, task)
-        oracle_u = _oracle_u(pool, pool_seed, task)
-        chosen_top = scores.sort_values(ascending=False).index[0]
-        reg = max(0.0, float(oracle_u - ref_s.loc[chosen_top]))
-        op_u = _operator_u(pool, pool_seed, task, strategy, ref_s)
-        mcdm_op_reg = max(0.0, float(oracle_u - op_u))
-        ndcg5 = ndcg_at_k(pool.df, scores, task.weights, attrs, k=5)
-        cos_sim = weight_cosine_similarity(weights, task.weights, attrs)
-        mae = float(np.mean(list(weight_mae(weights, task.weights, attrs).values())))
-        rows.append(
-            {
-                "tier2_model": t2_model_name,
-                "embedder_model": emb_model_name,
-                "method": method,
-                "pass_kind": pass_kind,
-                "query_kind": q_kind,
-                "difficulty": task.tier,
-                "is_ood": bool(task.is_ood),
-                "family_id": str(task.family_id or task.task_key),
-                "task_key": task.task_key,
-                "pool_seed": pool_seed,
-                "stream_seed": stream_seed,
-                "tier_used": tier_used,
-                "strategy": strategy,
-                "prompt_tokens": int(prompt_tokens),
-                "completion_tokens": int(completion_tokens),
-                "oracle_utility": float(oracle_u),
-                "mcdm_operator_regret": float(mcdm_op_reg),
-                "regret": reg,
-                "top1_hit": int(reg <= 1e-9),
-                "ndcg@5": ndcg5,
-                "w_cos_sim": cos_sim,
-                "w_mae": mae,
-                "latency_ms": lat_ms,
-                "t1_cost_usd": c_t1,
-                "t2_cost_usd": c_t2,
-                "total_cost_usd": c_t1 + c_t2,
-                "write_back_poison": int(tier_used == "index" and reg > 0.01),
-                "fallback_triggered": int(fallback_triggered),
-                "valid_weights": bool(_is_valid_simplex(weights, attrs)),
-                "is_synthetic_data": False,
-            }
-        )
-
-    def _record_cascade_dec(
-        method: str,
-        pass_kind: str,
-        q_kind: str,
-        task: Any,
-        pool: CandidatePool,
-        pool_seed: int,
-        stream_seed: int,
-        dec: Any,
-        has_t1_cost: bool,
-    ) -> None:
-        c_t1 = t1_unit_cost if (has_t1_cost and dec.tier != "index") else 0.0
-        c_t2 = (
-            _t2_cost_usd(dec.prompt_tokens, dec.completion_tokens, cfg.pricing, t2_model_name)
-            if dec.tier == "llm"
-            else 0.0
-        )
-        _record(
-            method,
-            pass_kind,
-            q_kind,
-            task,
-            pool,
-            pool_seed,
-            stream_seed,
-            dec.weights,
-            dec.tier,
-            dec.latency_seconds * 1000.0,
-            c_t1,
-            c_t2,
-            dec.fallback_triggered,
-            strategy=dec.strategy,
-            prompt_tokens=dec.prompt_tokens,
-            completion_tokens=dec.completion_tokens,
-            ranking=dec.ranking,
-        )
-
-    for s_idx in range(n_stream_seeds):
-        stream_seed = base_seed + 1000 + s_idx
-        rng = np.random.default_rng(stream_seed)
-        order = rng.permutation(len(base_queries))
-        shuffled_stream = [base_queries[int(i)] for i in order]
-
-        idx_cloud = SemanticIndex(tmp_dir / f"cloud_{tag}_{stream_seed}.db", embedder)
-        idx_exact = ExactHashIndex()
-        idx_margin = SemanticIndex(tmp_dir / f"margin_{tag}_{stream_seed}.db", embedder)
-        idx_local = SemanticIndex(tmp_dir / f"local_{tag}_{stream_seed}.db", embedder)
-        idx_cost_matched = SemanticIndex(tmp_dir / f"cm_{tag}_{stream_seed}.db", embedder)
-
-        ctrl_cloud = CascadeController(
-            agent_controller=t2_ctrl,
-            semantic_index=idx_cloud,
-            system1_model=t1_cloud,
-            similarity_threshold=tau_t0,
-            confidence_threshold=tau_t1,
-            write_back_tier1=True,
-            write_back_confidence_threshold=tau_write,
-            allow_tier2_write_back=allow_t2_wb,
-        )
-        ctrl_exact = CascadeController(
-            agent_controller=t2_ctrl,
-            semantic_index=idx_exact,
-            system1_model=t1_cloud,
-            similarity_threshold=tau_t0,
-            confidence_threshold=tau_t1,
-            write_back_tier1=True,
-            write_back_confidence_threshold=tau_write,
-            allow_tier2_write_back=allow_t2_wb,
-        )
-        ctrl_local = CascadeController(
-            agent_controller=t2_ctrl,
-            semantic_index=idx_local,
-            system1_model=t1_local,
-            similarity_threshold=tau_t0,
-            confidence_threshold=args.local_margin_threshold,
-            write_back_tier1=True,
-            write_back_confidence_threshold=args.local_margin_threshold,
-            allow_tier2_write_back=allow_t2_wb,
-        )
-        ctrl_margin = CascadeController(
-            agent_controller=t2_ctrl,
-            semantic_index=idx_margin,
-            system1_model=t1_local,
-            similarity_threshold=tau_t0,
-            confidence_threshold=tau_margin,
-            write_back_tier1=True,
-            write_back_confidence_threshold=tau_margin,
-            allow_tier2_write_back=allow_t2_wb,
-        )
-        ctrl_cost_matched = CascadeController(
-            agent_controller=t2_ctrl,
-            semantic_index=idx_cost_matched,
-            system1_model=t1_cloud,
-            similarity_threshold=tau_t0,
-            confidence_threshold=tau_cost_matched,
-            write_back_tier1=True,
-            write_back_confidence_threshold=tau_write,
-            allow_tier2_write_back=allow_t2_wb,
-        )
-
-        seen_tasks: set[str] = set()
-
-        for q_idx, (q_kind, q_text, task) in enumerate(shuffled_stream):
-            p_idx = (s_idx + q_idx) % len(test_pools)
-            pool = test_pools[p_idx]
-            pool_seed = base_seed + 10 + p_idx
-            pass_kind = "warm" if task.task_key in seen_tasks else "cold"
-            seen_tasks.add(task.task_key)
-
-            # 1. agent_full_t2 (convex archetype blending)
-            p2 = t2_cache.predict(
-                t2_ctrl, q_text, pool, cfg.llm.provider, t2_model_name,
-                "DirectWeightReasoner", s_hash, cfg.llm.temperature, strategy_override=None,
-            )
-            c2 = _t2_cost_usd(p2.input_tokens, p2.output_tokens, cfg.pricing, t2_model_name)
-            t_s = time.perf_counter()
-            r2 = score_pool(pool, p2.weights, p2.strategy)
-            s_ms = (time.perf_counter() - t_s) * 1000.0
-            _record(
-                "agent_full_t2", pass_kind, q_kind, task, pool, pool_seed, stream_seed,
-                p2.weights, "llm", p2.latency_ms + s_ms, 0.0, c2, p2.fallback_triggered,
-                strategy=p2.strategy, prompt_tokens=p2.input_tokens, completion_tokens=p2.output_tokens, ranking=r2,
-            )
-
-            # 2. Direct-regression OOD ablation (no archetypes)
-            p2_dir = t2_cache.predict(
-                t2_direct_ctrl, q_text, pool, cfg.llm.provider, t2_model_name,
-                "DirectWeightReasoner_NoArchetypes", s_hash, cfg.llm.temperature, strategy_override=None,
-            )
-            c2_dir = _t2_cost_usd(p2_dir.input_tokens, p2_dir.output_tokens, cfg.pricing, t2_model_name)
-            t_s_dir = time.perf_counter()
-            r2_dir = score_pool(pool, p2_dir.weights, p2_dir.strategy)
-            s_ms_dir = (time.perf_counter() - t_s_dir) * 1000.0
-            _record(
-                "direct_weight_ood_ablation", pass_kind, q_kind, task, pool, pool_seed, stream_seed,
-                p2_dir.weights, "llm", p2_dir.latency_ms + s_ms_dir, 0.0, c2_dir, p2_dir.fallback_triggered,
-                strategy=p2_dir.strategy, prompt_tokens=p2_dir.input_tokens, completion_tokens=p2_dir.output_tokens, ranking=r2_dir,
-            )
-
-            # 3. SupervisedWeightRegressor (Ridge on Train embeddings)
-            t_sup = time.perf_counter()
-            w_sup, _ = t1_supervised.predict(q_text)
-            sup_strat = t1_supervised.default_strategy
-            r_sup = score_pool(pool, w_sup, sup_strat)
-            sup_ms = (time.perf_counter() - t_sup) * 1000.0
-            _record(
-                "supervised_ridge_t1", pass_kind, q_kind, task, pool, pool_seed, stream_seed,
-                w_sup, "tier1_supervised", sup_ms, 0.0, 0.0, False,
-                strategy=sup_strat, prompt_tokens=0, completion_tokens=0, ranking=r_sup,
-            )
-
-            # 4. NonDecoupledLLMCascade (small -> large LLM)
-            nd_res = non_decoupled.decide(q_text, pool, strategy_override=None)
-            c_nd = (
-                _t2_cost_usd(nd_res.small_prompt_tokens, nd_res.small_completion_tokens, cfg.pricing, small_model_name)
-                + _t2_cost_usd(nd_res.large_prompt_tokens, nd_res.large_completion_tokens, cfg.pricing, t2_model_name)
-            )
-            _record(
-                "non_decoupled_llm_cascade", pass_kind, q_kind, task, pool, pool_seed, stream_seed,
-                nd_res.weights, nd_res.tier, nd_res.latency_seconds * 1000.0, 0.0, c_nd, nd_res.fallback_triggered,
-                strategy=nd_res.strategy, prompt_tokens=nd_res.prompt_tokens, completion_tokens=nd_res.completion_tokens, ranking=nd_res.ranking,
-            )
-
-            # 5. Cascade variants (route MCDM operator via select_mcdm_strategy)
-            for m_name, ctrl_m, t1_c, t1_lbl, has_t1_c in (
-                ("cascade_full_t0_t1_t2", ctrl_cloud, t1_cache, "decision", True),
-                ("exact_hash_t0_t1_t2", ctrl_exact, t1_cache, "decision", True),
-                ("cascade_local_t1_t2", ctrl_local, None, "local_embed", False),
-                ("margin_router_t0_t2", ctrl_margin, None, "local_embed", False),
-                ("cascade_cost_matched_tau", ctrl_cost_matched, t1_cache, "decision", True),
-            ):
-                dec = ctrl_m.decide_with_caches(
-                    q_text,
-                    pool,
-                    t1_cache=t1_c,
-                    t2_cache=t2_cache,
-                    strategy_override=None,
-                    schema_hash_str=s_hash,
-                    llm_provider=cfg.llm.provider,
-                    llm_model=t2_model_name,
-                    reasoner_mode="DirectWeightReasoner",
-                    llm_temperature=cfg.llm.temperature,
-                    tier1_label=t1_lbl,
-                    allow_write_back=True,
-                )
-                _record_cascade_dec(m_name, pass_kind, q_kind, task, pool, pool_seed, stream_seed, dec, has_t1_c)
-
-    return pd.DataFrame(rows), {"t2_ctrl": t2_ctrl}
-
-
-def _summarize_df_metrics(
-    df: pd.DataFrame,
-    methods: Sequence[str],
-) -> Tuple[
-    Dict[str, float],
-    Dict[str, Dict[str, float]],
-    Dict[str, Dict[str, float]],
-    Dict[str, Dict[str, float]],
-    Dict[str, Dict[str, float]],
-    Dict[str, Dict[str, int]],
-    Dict[str, Any],
-]:
-    hv_summary: Dict[str, float] = {}
-    regret_vec_summary: Dict[str, Dict[str, float]] = {}
-    composite_profiles_summary: Dict[str, Dict[str, float]] = {}
-    latency_stats: Dict[str, Dict[str, float]] = {}
-    token_summary: Dict[str, Dict[str, float]] = {}
-    strategy_counts: Dict[str, Dict[str, int]] = {}
-
-    sla_cost_cap = float(DEFAULT_LOCKED_NADIR[1])
-    sla_lat_cap = float(DEFAULT_LOCKED_NADIR[2])
-    eligible_sla: List[Dict[str, Any]] = []
-
-    for method in methods:
-        method_df = df[df["method"] == method]
-        if len(method_df) == 0:
-            continue
-        p50_ms, p95_ms, p99_ms = latency_p50_p95_p99(method_df["latency_ms"])
-        mean_reg = float(method_df["regret"].mean())
-        cost_1k = float(method_df["total_cost_usd"].mean() * 1000.0)
-        mean_op_reg = float(method_df["mcdm_operator_regret"].mean()) if "mcdm_operator_regret" in method_df.columns else 0.0
-
-        pts = np.array([[mean_reg, cost_1k, float(p95_ms)]])
-        hv_summary[method] = pareto_hypervolume(pts, nadir=DEFAULT_LOCKED_NADIR)
-        rvec = compute_regret_vector(
-            quality_regret=mean_reg,
-            cost_usd_per_1k=cost_1k,
-            oracle_cost_usd_per_1k=0.0,
-            latency_ms=float(p95_ms),
-            sla_latency_ms=sla_lat_cap,
-            escalation_regret=float((method_df["tier_used"].isin(["llm", "large_llm"])).mean()),
-            cache_poison_regret=float(method_df["write_back_poison"].mean()),
-            mcdm_operator_regret=mean_op_reg,
-        )
-        regret_vec_summary[method] = rvec
-        composite_profiles_summary[method] = composite_regret_profiles(rvec)
-        latency_stats[method] = {"p50_ms": float(p50_ms), "p95_ms": float(p95_ms), "p99_ms": float(p99_ms)}
-        in_tot = int(method_df["prompt_tokens"].sum()) if "prompt_tokens" in method_df.columns else 0
-        out_tot = int(method_df["completion_tokens"].sum()) if "completion_tokens" in method_df.columns else 0
-        n_q = len(method_df)
-        token_summary[method] = {
-            "prompt_tokens_total": float(in_tot),
-            "completion_tokens_total": float(out_tot),
-            "mean_prompt_tokens": float(in_tot / n_q) if n_q else 0.0,
-            "mean_completion_tokens": float(out_tot / n_q) if n_q else 0.0,
-        }
-        if "strategy" in method_df.columns:
-            strategy_counts[method] = {str(k): int(v) for k, v in method_df["strategy"].value_counts().to_dict().items()}
-        if cost_1k <= sla_cost_cap and float(p95_ms) <= sla_lat_cap:
-            eligible_sla.append(
-                {
-                    "method": method,
-                    "mean_regret": mean_reg,
-                    "cost_per_1k_usd": cost_1k,
-                    "p95_ms": float(p95_ms),
-                }
-            )
-
-    best_sla = min(eligible_sla, key=lambda r: r["mean_regret"]) if eligible_sla else None
-    sla_summary: Dict[str, Any] = {
-        "cost_cap_usd_per_1k": sla_cost_cap,
-        "latency_p95_cap_ms": sla_lat_cap,
-        "best_method": best_sla["method"] if best_sla else None,
-        "min_regret": best_sla["mean_regret"] if best_sla else None,
-        "eligible_methods": eligible_sla,
-    }
-    return (
-        hv_summary,
-        regret_vec_summary,
-        composite_profiles_summary,
-        latency_stats,
-        token_summary,
-        strategy_counts,
-        sla_summary,
-    )
 
 
 def main() -> int:
@@ -591,21 +86,22 @@ def main() -> int:
     tau_cost_matched = float(locked.get("tau_t1_cost_matched", max(0.35, tau_t1 - 0.10)))
     allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
 
-    tier2_models = _parse_csv_arg(args.tier2_models, cfg.llm.model)
-    embedder_models = _parse_csv_arg(args.embedder_models, cfg.cascade.embedder_model)
+    tier2_models = parse_csv_arg(args.tier2_models, cfg.llm.model)
+    embedder_models = parse_csv_arg(args.embedder_models, cfg.cascade.embedder_model)
 
     base_seed = cfg.cloud_iaas.seed
     pool_size = cfg.cloud_iaas.pool_size
     n_pools = args.n_pools if args.n_pools is not None else (2 if args.dry_run else 20)
     n_stream_seeds = max(1, int(args.n_stream_seeds))
 
-    norm_df, is_synth = load_cloud_iaas_normalized(cfg.paths.data_dir)
-    if is_synth:
-        raise RuntimeError("Refusing to run Stage 4 test on synthetic data")
-
-    test_pools: List[CandidatePool] = [
-        sample_cloud_iaas_pool(norm_df, n=pool_size, seed=base_seed + i) for i in range(10, 10 + n_pools)
-    ]
+    _, test_pools = load_validated_cloud_iaas_pools(
+        cfg.paths.data_dir,
+        pool_size=pool_size,
+        base_seed=base_seed,
+        n_pools=n_pools,
+        seed_offset=10,
+        caller_name="Stage 4 test",
+    )
 
     archetypes = cfg.cloud_iaas.cloud_iaas_archetypes or DEFAULT_CLOUD_IAAS_ARCHETYPES
     attrs = tuple(CLOUD_IAAS_ATTRIBUTE_COLUMNS)
@@ -630,18 +126,7 @@ def main() -> int:
             t2_cache = Tier2LLMCache(tmp_dir / "t2_cache.jsonl")
         else:
             tasks_list = all_test_tasks
-            t1_cloud = GeminiDecisionModel(
-                model_id=cfg.cascade.gemini_decision_model,
-                api_version=cfg.cascade.gemini_decision_api_version,
-                api_key_env=cfg.cascade.gemini_decision_api_key_env,
-                mode="choice",
-                confidence_agg="mean",
-                qos_archetypes=archetypes,
-                rate_limiter=RateLimiter(cfg.rate_limit.tier1_min_interval_s),
-                max_retries=cfg.rate_limit.max_retries,
-                backoff_base_s=cfg.rate_limit.backoff_base_s,
-                backoff_max_s=cfg.rate_limit.backoff_max_s,
-            )
+            t1_cloud = build_t1_cloud_model(cfg, archetypes)
             t1_cache = Tier1DecisionCache(args.t1_cache)
             t2_cache = Tier2LLMCache(args.t2_cache)
 
@@ -704,7 +189,7 @@ def main() -> int:
             for emb_m in embedder_models:
                 emb_obj = _get_embedder(emb_m)
                 t2_be = _get_backend(t2_m)
-                pair_df, pair_ctx = _evaluate_model_pair(
+                pair_df, pair_ctx = evaluate_model_pair(
                     cfg=cfg,
                     args=args,
                     tmp_dir=tmp_dir,
@@ -718,7 +203,6 @@ def main() -> int:
                     t1_cache=t1_cache,
                     t2_cache=t2_cache,
                     test_pools=test_pools,
-                    tasks_list=tasks_list,
                     base_queries=base_queries,
                     archetypes=archetypes,
                     seen_archetypes=seen_archetypes,
@@ -741,31 +225,10 @@ def main() -> int:
                     primary_df = pair_df
                     primary_t2_ctrl = pair_ctx["t2_ctrl"]
 
-                pair_hv, _, _, pair_lat, pair_tok, _, _ = _summarize_df_metrics(pair_df, METHODS_ORDER)
-                for m_name in METHODS_ORDER:
-                    sub_m = pair_df[pair_df["method"] == m_name]
-                    if len(sub_m) == 0:
-                        continue
-                    sweep_rows.append(
-                        {
-                            "tier2_model": t2_m,
-                            "embedder_model": emb_m,
-                            "method": m_name,
-                            "n_queries": int(len(sub_m)),
-                            "mean_regret": float(sub_m["regret"].mean()),
-                            "top1_hit_rate": float(sub_m["top1_hit"].mean()),
-                            "warm_t0_hit_rate": warm_t0_hit_rate(sub_m["tier_used"].tolist(), sub_m["pass_kind"].tolist()),
-                            "t2_esc_rate": float(sub_m["tier_used"].isin(["llm", "large_llm"]).mean()),
-                            "p50_ms": pair_lat[m_name]["p50_ms"],
-                            "p95_ms": pair_lat[m_name]["p95_ms"],
-                            "p99_ms": pair_lat[m_name]["p99_ms"],
-                            "cost_per_1k_usd": float(sub_m["total_cost_usd"].mean() * 1000.0),
-                            "pareto_hypervolume": float(pair_hv[m_name]),
-                            "prompt_tokens_total": int(pair_tok[m_name]["prompt_tokens_total"]),
-                            "completion_tokens_total": int(pair_tok[m_name]["completion_tokens_total"]),
-                            "is_synthetic_data": False,
-                        }
-                    )
+                pair_hv, _, _, pair_lat, pair_tok, _, _ = summarize_df_metrics(pair_df, METHODS_ORDER)
+                sweep_rows.extend(
+                    build_sweep_rows(pair_df, t2_m, emb_m, METHODS_ORDER, pair_hv, pair_lat, pair_tok)
+                )
 
         assert primary_df is not None and primary_t2_ctrl is not None
         df = primary_df
@@ -789,7 +252,7 @@ def main() -> int:
             token_summary,
             strategy_counts,
             sla_summary,
-        ) = _summarize_df_metrics(df, METHODS_ORDER)
+        ) = summarize_df_metrics(df, METHODS_ORDER)
 
         print(f"\n=== Stage 4 Test Split ({n_stream_seeds} stream seeds, tau_T0*={tau_t0}, tau_T1*={tau_t1}, tau_cm={tau_cost_matched}) ===")
         pw_rows = []
@@ -816,27 +279,7 @@ def main() -> int:
                 ])
         print(tabulate(pw_rows, headers=["method", "pass", "n", "t0_hit%", "t2_esc%", "p50_ms", "p95_ms", "p99_ms", "cost_per_1k", "regret", "poison%"], tablefmt="github"))
 
-        # Family-clustered Wilcoxon + Holm-Bonferroni + Cliff's delta vs cascade_full_t0_t1_t2
-        ours_fam = df[df["method"] == "cascade_full_t0_t1_t2"].groupby("family_id")["regret"].mean()
-        baselines = [m for m in METHODS_ORDER if m != "cascade_full_t0_t1_t2"]
-        raw_ps: List[float] = []
-        sig_records: Dict[str, Dict[str, float]] = {}
-        for bm in baselines:
-            bm_fam = df[df["method"] == bm].groupby("family_id")["regret"].mean()
-            common = ours_fam.index.intersection(bm_fam.index)
-            x_v = ours_fam.loc[common].to_numpy(dtype=float)
-            y_v = bm_fam.loc[common].to_numpy(dtype=float)
-            p_raw = _safe_wilcoxon_p(x_v, y_v)
-            raw_ps.append(p_raw)
-            sig_records[bm] = {
-                "n_families": int(len(common)),
-                "p_raw": p_raw,
-                "cliffs_delta": cliffs_delta(x_v, y_v),
-            }
-        adj_ps = holm_bonferroni(raw_ps)
-        for bm, p_adj in zip(baselines, adj_ps):
-            sig_records[bm]["p_holm"] = float(p_adj)
-
+        sig_records = compute_family_clustered_significance(df, METHODS_ORDER)
         fb_summary: Dict[str, Any] = {}
         for m in METHODS_ORDER:
             sub_m = df[df["method"] == m]
@@ -912,8 +355,8 @@ def main() -> int:
                 "post_ece": binary_expected_calibration_error(p_err_post, errs_arr),
                 "pre_brier": brier_score(p_err_pre, errs_arr),
                 "post_brier": brier_score(p_err_post, errs_arr),
-                "pre_bins": _calibration_bins(1.0 - p_err_pre, 1.0 - errs_arr),
-                "post_bins": _calibration_bins(1.0 - p_err_post, 1.0 - errs_arr),
+                "pre_bins": calibration_bins(1.0 - p_err_pre, 1.0 - errs_arr),
+                "post_bins": calibration_bins(1.0 - p_err_post, 1.0 - errs_arr),
             }
             (runs_dir / "stage4_heldout_calibration.json").write_text(json.dumps(heldout_cal, indent=2), encoding="utf-8")
 
@@ -989,7 +432,7 @@ def main() -> int:
                     )
                     ct1 = t1_unit_cost if dec_p.tier != "index" else 0.0
                     ct2 = (
-                        _t2_cost_usd(dec_p.prompt_tokens, dec_p.completion_tokens, cfg.pricing, primary_t2)
+                        t2_cost_usd(dec_p.prompt_tokens, dec_p.completion_tokens, cfg.pricing, primary_t2)
                         if dec_p.tier == "llm"
                         else 0.0
                     )
@@ -1020,7 +463,7 @@ def main() -> int:
                             "total_cost_usd": ct1 + ct2,
                             "write_back_poison": int(dec_p.tier == "index" and reg_p > 0.01),
                             "fallback_triggered": int(dec_p.fallback_triggered),
-                            "valid_weights": bool(_is_valid_simplex(dec_p.weights, attrs)),
+                            "valid_weights": bool(is_valid_simplex(dec_p.weights, attrs)),
                             "is_synthetic_data": False,
                         }
                     )
