@@ -1,11 +1,11 @@
 {
   "include": [
-    "experiments",
-    "src",
+    "cascade_qos",
+    "scripts",
     "tests"
   ],
   "extraPaths": [
-    "src",
-    "experiments"
+    ".",
+    "scripts"
   ]
 }

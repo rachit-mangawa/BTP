@@ -28,9 +28,13 @@ dependencies = [
     "tqdm>=4.65",
 ]
 
+[project.scripts]
+cascade-qos-figures = "cascade_qos.analysis.stage_figures:main"
+
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
+include = ["cascade_qos*"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["."]
 testpaths = ["tests"]

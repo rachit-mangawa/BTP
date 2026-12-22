@@ -25,31 +25,31 @@
 
 ## 2. What Was Built & How It Works
 
-### A. Unified Cascade Execution & MCDM Routing (`src/cascade_qos/tiers/cascade.py`)
+### A. Unified Cascade Execution & MCDM Routing (`cascade_qos/tiers/cascade.py`)
 - **`CascadeController.decide_with_caches(...)`** unifies live and cached Stage 4 execution:
   1. **Tier 0 (`SemanticIndex` / `ExactHashIndex`):** Cosine similarity lookup ($\ge \tau_{\text{t0}}$); hits re-run `compute_pool_perception` + `select_mcdm_strategy` on the live pool `S_t` so cached weights remain invariant to pool drift.
   2. **Tier 1 (`Tier1DecisionCache` / `GeminiDecisionModel` / `LocalEmbeddingTier1`):** Predicts intent weights $w_1$ and raw confidence $c_1$. If $c_1 \ge \tau_{\text{esc}}$, serves $w_1$; if $c_1 \ge \tau_{\text{write}}$ and `allow_write_back=True`, admits $(e, w_1)$ to Tier 0.
   3. **Tier 2 (`Tier2LLMCache` / `AgentController` + `DirectWeightReasoner`):** Triggered when $c_1 < \tau_{\text{esc}}$, constrained to convex archetype blending (`allow_tier2_write_back=False`), and validated by the 6-check gate (`validation.py`).
   4. **MCDM Dispatch (`score_pool`):** Routes pools via `select_mcdm_strategy` (`weighted_sum`, `topsis`, or `skyline_then_topsis`) using `PoolPerception` (`outlier_fraction`, `conflict_score`) and measures actual `time.perf_counter()` latency.
 
-### B. Modularized Codebase (`src/cascade_qos/`)
+### B. Modularized Codebase (`cascade_qos/`)
 - **`eval/` split:** Monolithic `protocols.py` (947 lines) decomposed into `eval/stable.py`, `eval/drift_eval.py`, and `eval/stress.py` (plus `inject_correlated_missingness` for block/provider column outages).
 - **`tiers/` split:** Monolithic `tier2_llm.py` (1,112 lines) decomposed into `tiers/backends.py`, `tiers/memory.py`, `tiers/reasoners.py`, and `tiers/tier2_cache.py`.
 - **`analysis/` split:** Monolithic `stage_figures.py` decomposed into `analysis/stage_plots.py`, `analysis/paper_figures.py`, and `analysis/paper_tables.py`, with `analysis/stage_figures.py` preserved as the CLI and public re-export entrypoint.
-- **`experiments/` & legacy isolation:** Shared Stage 4 helpers extracted to `experiments/_stage4_common.py`; legacy QWS-only scripts (`build_artifacts.py`, `run_drift.py`, `run_stability.py`, `run_stable.py`, `run_stress_tests.py`, `run_sweep.py`) archived under `experiments/legacy/`, and unused `sweep:` config pruned from `config.yaml`.
+- **`scripts/` shared helpers:** Shared Stage 4 helpers extracted to `scripts/_stage4_common.py`, and unused `sweep:` config pruned from `config.yaml`.
 
 ### C. Family-Disjoint Benchmark, Raw-Score CRC & Baselines
-- **`CLOUD_IAAS_SPLITS` (`src/cascade_qos/data/cloud_iaas_splits.py`, `tasks.py`):** `125` unique intent families (`375` strings) with analytically derived simplex weights. `20` OOD Hard tasks (`is_ood=True`) reside strictly in `"test"` and are LP-verified to lie outside the convex hull of the 6 seen archetypes.
-- **`crc_threshold_raw` (`src/cascade_qos/eval/metrics.py`):** Enforces $\frac{n}{n+1}\hat{R}_n(\tau) + \frac{1}{n+1} \le \alpha$ at $\alpha = 0.05$ over pool-averaged binary risk ($\mathbb{I}[\text{regret} > 0.01]$) per unique Calibration family.
-- **Baselines (`src/cascade_qos/tiers/tier1_supervised.py`):**
+- **`CLOUD_IAAS_SPLITS` (`cascade_qos/data/cloud_iaas_splits.py`, `tasks.py`):** `125` unique intent families (`375` strings) with analytically derived simplex weights. `20` OOD Hard tasks (`is_ood=True`) reside strictly in `"test"` and are LP-verified to lie outside the convex hull of the 6 seen archetypes.
+- **`crc_threshold_raw` (`cascade_qos/eval/metrics.py`):** Enforces $\frac{n}{n+1}\hat{R}_n(\tau) + \frac{1}{n+1} \le \alpha$ at $\alpha = 0.05$ over pool-averaged binary risk ($\mathbb{I}[\text{regret} > 0.01]$) per unique Calibration family.
+- **Baselines (`cascade_qos/tiers/tier1_supervised.py`):**
   - `SupervisedWeightRegressor`: Ridge/MLP on L2-normalized `Train` embeddings predicting simplex weights.
   - `NonDecoupledLLMCascade`: `small -> large` LLM cascade with identical 6-check `validate_agent_output`, retry budget, rate-limit overhead subtraction, and query-level memoization.
-  - Multi-LLM (`--tier2-models`) and multi-embedder (`--embedder-models`) sweep support in `experiments/05_eval_cascade.py`.
+  - Multi-LLM (`--tier2-models`) and multi-embedder (`--embedder-models`) sweep support in `scripts/05_eval_cascade.py`.
 
 ### D. Multi-Dimensional Regret, Hypervolume & Artifacts
 - **8D Regret Suite (`metrics.py`):** `compute_regret_vector` tracks Selection Quality, Cost, Latency SLA, Routing/Escalation, Cache Poisoning, Drift, Instability/Missingness, and MCDM Operator regrets.
 - **Headline & Statistical Rigor:** Fixed-nadir 3D `pareto_hypervolume` (`DEFAULT_LOCKED_NADIR = (0.10, 0.30, 1000.0)` using `p95` latency), `composite_regret_profiles` (`cost_first`, `latency_critical`, `accuracy_first`), family-clustered Wilcoxon + `holm_bonferroni` + `cliffs_delta`, and `build_no_query_untouched_table` (`table4_no_query_untouched.{csv,tex}` separating `Stable (Cold)`, `Stable (Warm)`, and `OOD Hard`).
-- **Reproducibility & Stress Runners:** Added `experiments/06_eval_stress.py`, `experiments/07_eval_drift.py`, and `experiments/08_eval_stability.py`.
+- **Reproducibility & Stress Runners:** Added `scripts/06_eval_stress.py`, `scripts/07_eval_drift.py`, and `scripts/08_eval_stability.py`.
 
 ### E. Test Suite (`tests/`)
 Reorganized into 8 focused modules + `conftest.py` (`55` tests total, **55 passed, 0 skipped, 0 warnings**):
@@ -63,14 +63,14 @@ Run all commands from the worktree root (`.worktrees/research-grade-cascade-qos`
 
 | Command | Purpose |
 | :--- | :--- |
-| `uv run python experiments/00_prepare_data.py` | Download and verify real Cloud IaaS, WS-DREAM 2, and QWS datasets |
+| `uv run python scripts/00_prepare_data.py` | Download and verify real Cloud IaaS, WS-DREAM 2, and QWS datasets |
 | `uv run pytest -q` | Run full 55-test suite (offline, 0 warnings, 0 skips) |
-| `uv run python experiments/04_calibrate_crc.py --dry-run` | Verify `Train`-CV + raw-score 1D CRC tuning offline |
-| `uv run python experiments/04_calibrate_crc.py` | Run live Stage 4 calibration and lock `stage4_locked_params.json` |
-| `uv run python experiments/05_eval_cascade.py` | Run live 50-family held-out test, OOD Hard slice, and baselines |
-| `uv run python experiments/06_eval_stress.py` | Run scalability, MCAR + correlated missingness, and online stream |
-| `uv run python experiments/07_eval_drift.py` | Regenerate `stage4_wsdream2_real_drift.csv` |
-| `uv run python experiments/08_eval_stability.py` | Regenerate `stage4_cloud_iaas_stability.csv` |
+| `uv run python scripts/04_calibrate_crc.py --dry-run` | Verify `Train`-CV + raw-score 1D CRC tuning offline |
+| `uv run python scripts/04_calibrate_crc.py` | Run live Stage 4 calibration and lock `stage4_locked_params.json` |
+| `uv run python scripts/05_eval_cascade.py` | Run live 50-family held-out test, OOD Hard slice, and baselines |
+| `uv run python scripts/06_eval_stress.py` | Run scalability, MCAR + correlated missingness, and online stream |
+| `uv run python scripts/07_eval_drift.py` | Regenerate `stage4_wsdream2_real_drift.csv` |
+| `uv run python scripts/08_eval_stability.py` | Regenerate `stage4_cloud_iaas_stability.csv` |
 | `uv run python -m cascade_qos.analysis.stage_figures` | Regenerate all paper figures (`fig1`–`fig8`) and LaTeX tables (`table1`–`table6`) |
 
 ---

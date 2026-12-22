@@ -23,19 +23,27 @@ flowchart LR
 
 ## Module Boundaries
 
-- **`src/cascade_qos/types.py`**: Core immutable/structured contracts (`CandidatePool`, `CascadeDecision`, `PoolPerception`, `System1Model`) and canonical attribute lists (`CLOUD_IAAS_ATTRIBUTE_COLUMNS`, `WSDREAM_ATTRIBUTE_COLUMNS`).
-- **`src/cascade_qos/config.py`**: Typed dataclasses (`AppConfig`, `CascadeConfig`, `LLMConfig`, `RateLimitConfig`, `EvalConfig`, `DriftConfig`) loaded from `config.yaml`.
-- **`src/cascade_qos/data/`**: Dataset ingestion (`cloud_iaas.py`, `wsdream.py`, `qws.py`), benefit-oriented normalization (`preprocessing.py`), and family-disjoint 3-way splits (`cloud_iaas_splits.py`, `tasks.py`). Every loader verifies `is_synthetic_data=False`.
-- **`src/cascade_qos/tiers/`**:
+### Core Package (`cascade_qos/`)
+
+- **`types.py`**: Core immutable/structured contracts (`CandidatePool`, `CascadeDecision`, `PoolPerception`, `System1Model`) and canonical attribute lists (`CLOUD_IAAS_ATTRIBUTE_COLUMNS`, `WSDREAM_ATTRIBUTE_COLUMNS`).
+- **`config.py`**: Typed dataclasses (`AppConfig`, `CascadeConfig`, `LLMConfig`, `RateLimitConfig`, `EvalConfig`, `DriftConfig`) loaded from `config.yaml`.
+- **`data/`**: Dataset ingestion (`cloud_iaas.py`, `wsdream.py`, `qws.py`), benefit-oriented normalization (`preprocessing.py`), and family-disjoint 3-way splits (`cloud_iaas_splits.py`, `tasks.py`). Every loader verifies `is_synthetic_data=False`.
+- **`tiers/`**:
   - `tier0_index.py`: SQLite-backed `SemanticIndex` (`SentenceTransformerEmbedder`) and `ExactHashIndex` baseline.
   - `tier1_gemini_decision.py` / `tier1_local_embed.py` / `tier1_laya.py` / `tier1_supervised.py`: Tier 1 intent classifiers, `SupervisedWeightRegressor`, `NonDecoupledLLMCascade`, and `tier1_cache.py` response cache.
   - `backends.py`, `memory.py`, `reasoners.py`, `tier2_cache.py`: `AgentController`, `DirectWeightReasoner`, `MemoryStore`, `Tier2LLMCache`, and multi-provider backends.
   - `validation.py`: Deterministic 6-check validator enforcing valid JSON, allowed MCDM strategy, known attribute keys, non-negative weights, simplex normalization, and concentration cap `theta(d)`.
   - `cascade.py`: `CascadeController` (`decide` and `decide_with_caches`) orchestrating Tier 0, Tier 1, Tier 2, validation, `PoolPerception` MCDM routing, and dispatch.
   - `rate_limit.py`: Thread-safe `RateLimiter` and exponential backoff for API calls.
-- **`src/cascade_qos/mcdm/`**: `weighted_sum.py`, `topsis.py`, Numba-accelerated `skyline.py`, and `dispatch.py` (`score_pool`).
-- **`src/cascade_qos/eval/`**: 8D regret suite, locked-nadir `pareto_hypervolume`, raw-score `crc_threshold_raw`, `best_per_pool_oracle_utility`, Holm-Bonferroni, Cliff's delta, `build_no_query_untouched_table` (`metrics.py`), `stable.py`, `drift_eval.py`, `stress.py`, and `drift.py`.
-- **`src/cascade_qos/analysis/`**: Publication figures (`stage_figures.py` CLI/re-export entrypoint, `stage_plots.py`, `paper_figures.py`, `figures.py`) and CSV/LaTeX table generators (`paper_tables.py`, `tables.py`).
+- **`mcdm/`**: `weighted_sum.py`, `topsis.py`, Numba-accelerated `skyline.py`, and `dispatch.py` (`score_pool`).
+- **`eval/`**: 8D regret suite, locked-nadir `pareto_hypervolume`, raw-score `crc_threshold_raw`, `best_per_pool_oracle_utility`, Holm-Bonferroni, Cliff's delta, `build_no_query_untouched_table` (`metrics.py`), `stable.py`, `drift_eval.py`, `stress.py`, and `drift.py`.
+- **`analysis/`**: Publication figures (`stage_figures.py` CLI/re-export entrypoint, `stage_plots.py`, `paper_figures.py`, `figures.py`) and CSV/LaTeX table generators (`paper_tables.py`, `tables.py`).
+
+### Executables, Data, and Outputs
+
+- **`scripts/`**: Stage 1–4 pipeline runners (`00_prepare_data.py`–`08_eval_stability.py`) and shared Stage 4 helpers (`_stage4_common.py`, `_dry_run.py`).
+- **`tests/`**: 8 focused offline unit, integration, and `--dry-run` smoke modules (`test_data`, `test_mcdm`, `test_tiers`, `test_cascade`, `test_eval`, `test_stress_and_drift`, `test_figures`, `test_smoke`).
+- **`data/` & `results/`**: CCDS-aligned raw/interim/processed/external data stages and run logs, caches, tables, and figures.
 
 ## Architecture Decision Records
 
@@ -73,8 +81,13 @@ See [docs/DECISIONS.md](docs/DECISIONS.md) for `ADR-005`–`ADR-008` (family-dis
 - **Alternatives Considered:** End-to-end LLM listwise reranking (rejected: high cost and latency, non-deterministic under pool updates).
 - **Consequences:** Scoring 200 candidates adds sub-millisecond overhead and supports exact `0.0%` disagreement checks across repeated prompts.
 
+## Testing & Verification Protocol
+
+1. **Offline Unit & Integration Suite:** Run `uv run pytest -q` (55 tests covering data splits, MCDM operators, Tier 0–2 validation, `CascadeController`, 8D regret/CRC metrics, stress/drift, and figure generation).
+2. **Dry-Run Pipeline Smoke Checks:** Scripts in `scripts/` support `--dry-run` to validate end-to-end execution without external API calls.
+3. **CI Hygiene Checks:** `.github/workflows/ci.yml` verifies no API keys or local machine paths are committed in tracked files before running `pytest`.
+
 ## Operational Notes
 
 - **Synthetic Data Guard:** `build_paper_artifacts()` and all data loaders raise `RuntimeError` if any row has `is_synthetic_data=True`.
 - **SQLite Thread Safety:** `SemanticIndex` uses a SQLite backend with thread-safe connection handling (`tier0_index.py`) and `CascadeController` guards Tier 2 calls with `_tier2_lock`.
-- **Graphify Maintenance:** Running `graphify update .` re-extracts AST `import` nodes without a `source_file` (e.g., `numpy`, `pandas`, `typing`). Prune nodes lacking `source_file` from `graphify-out/graph.json` when refreshing `GRAPH_REPORT.md` and `graph.html` so community hubs reflect project modules.

@@ -14,9 +14,9 @@ env/
 .env
 .agents/
 skills-lock.json
-btp_report/
+graphify-out/
 
-# Tooling Caches
+# Tooling & Agent Artifacts
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -25,10 +25,13 @@ coverage.xml
 htmlcov/
 .worktrees/
 .superpowers/
-graphify-out/cache/
+graphify-out/
+docs/
 
 # Reproducible Datasets & Runtime State
 /data/
+!/data/README.md
+/results/smoke/
 /memory_store/
 *.db
 *.sqlite

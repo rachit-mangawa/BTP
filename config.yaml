@@ -1,5 +1,5 @@
 # 3-Tier Cascade QoS Service Selection configuration.
-# Pass --config path/to/file.yaml to any script in experiments/.
+# Pass --config path/to/file.yaml to any script in scripts/.
 
 cascade:
   tier1_backend: gemini_decision   # gemini_decision | laya
