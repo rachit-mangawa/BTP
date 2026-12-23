@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
@@ -12,11 +13,15 @@ import pandas as pd
 from sklearn.isotonic import IsotonicRegression
 from tabulate import tabulate
 
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
 from _dry_run import DryRunEmbedder, DryRunSystem1
-from _stage4_common import build_t1_cloud_model, load_validated_cloud_iaas_pools, t2_cost_usd
-from cascade_qos.config import load_config
-from cascade_qos.data.tasks import CLOUD_IAAS_SPLITS, CLOUD_IAAS_TASK_PROFILE_BY_KEY
-from cascade_qos.eval.metrics import (
+from _common import build_t1_cloud_model, load_validated_cloud_iaas_pools, t2_cost_usd
+from scripts.config import load_config
+from scripts.data.tasks import CLOUD_IAAS_SPLITS, CLOUD_IAAS_TASK_PROFILE_BY_KEY
+from scripts.eval.metrics import (
     binary_expected_calibration_error,
     brier_score,
     crc_threshold_raw,
@@ -24,15 +29,15 @@ from cascade_qos.eval.metrics import (
     warm_t0_hit_rate,
     weight_mae,
 )
-from cascade_qos.mcdm.dispatch import score_pool
-from cascade_qos.tiers.cascade import CascadeController, compute_pool_perception, select_mcdm_strategy
-from cascade_qos.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
-from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
-from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
-from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
-from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES, LocalEmbeddingTier1
-from cascade_qos.tiers.tier2_cache import Tier2LLMCache
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+from scripts.mcdm.dispatch import score_pool
+from scripts.tiers.cascade import CascadeController, compute_pool_perception, select_mcdm_strategy
+from scripts.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
+from scripts.tiers.tier1_cache import Tier1DecisionCache, schema_hash
+from scripts.tiers.backends import MockBackend, build_backend_from_config
+from scripts.tiers.reasoners import AgentController, DirectWeightReasoner
+from scripts.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES, LocalEmbeddingTier1
+from scripts.tiers.tier2_cache import Tier2LLMCache
+from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
 
 class _CachedEmbedder:
@@ -51,13 +56,6 @@ class _CachedEmbedder:
             self._cache[text] = np.asarray(self._inner.embed(text), dtype=np.float32)
         return self._cache[text]
 
-TAU_ESC_GRID = [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85]
-TAU_WRITE_GRID = [0.70, 0.75, 0.80, 0.85, 0.90]
-TAU_T0_GRID = [0.80, 0.85, 0.90, 0.93]
-TAU_MARGIN_GRID = [0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.15, 0.20]
-POLICIES = ["ungated", "gated"]
-
-
 def _task_queries(tasks: Sequence[Any]) -> List[Tuple[str, str, Any]]:
     queries: List[Tuple[str, str, Any]] = []
     for task in tasks:
@@ -73,21 +71,25 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--n-pools", type=int, default=None)
     parser.add_argument("--runs-dir", type=str, default=None)
-    parser.add_argument("--t1-cache", default="results/cache/tier1_decision_cache.jsonl")
-    parser.add_argument("--t2-cache", default="results/cache/tier2_llm_cache.jsonl")
+    parser.add_argument("--t1-cache", default=None)
+    parser.add_argument("--t2-cache", default=None)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
     base_seed = cfg.cloud_iaas.seed
     pool_size = cfg.cloud_iaas.pool_size
-    n_pools = args.n_pools if args.n_pools is not None else (2 if args.dry_run else 10)
+    n_pools = args.n_pools if args.n_pools is not None else (
+        cfg.calibration.dry_run_n_pools if args.dry_run else cfg.calibration.n_pools
+    )
+    t1_cache_path = args.t1_cache or cfg.paths.t1_cache_path
+    t2_cache_path = args.t2_cache or cfg.paths.t2_cache_path
 
     _, cal_pools = load_validated_cloud_iaas_pools(
         cfg.paths.data_dir,
         pool_size=pool_size,
         base_seed=base_seed,
         n_pools=n_pools,
-        seed_offset=0,
+        seed_offset=cfg.calibration.seed_offset,
         caller_name="Stage 4 tuning",
     )
 
@@ -112,24 +114,24 @@ def main() -> int:
             t2_cache = Tier2LLMCache(tmp_dir / "t2_cache.jsonl")
             train_tasks = CLOUD_IAAS_SPLITS["train"][:5]
             cal_tasks = CLOUD_IAAS_SPLITS["cal"]
-            tau_t0_grid = TAU_T0_GRID[:2]
-            tau_esc_grid = [0.60, 0.80]
-            tau_write_grid = [0.70, 0.85]
-            tau_margin_grid = TAU_MARGIN_GRID[:2]
+            tau_t0_grid = list(cfg.calibration.tau_t0_grid)[:2]
+            tau_esc_grid = list(cfg.calibration.dry_run_tau_esc_grid)
+            tau_write_grid = list(cfg.calibration.dry_run_tau_write_grid)
+            tau_margin_grid = list(cfg.calibration.tau_margin_grid)[:2]
         else:
             raw_embedder = SentenceTransformerEmbedder(cfg.cascade.embedder_model)
             raw_embedder.warmup()
             embedder = _CachedEmbedder(raw_embedder)
             t1_model = build_t1_cloud_model(cfg, archetypes)
-            t1_cache = Tier1DecisionCache(args.t1_cache)
+            t1_cache = Tier1DecisionCache(t1_cache_path)
             t2_backend = build_backend_from_config(cfg.llm, rate_limit=cfg.rate_limit)
-            t2_cache = Tier2LLMCache(args.t2_cache)
+            t2_cache = Tier2LLMCache(t2_cache_path)
             train_tasks = CLOUD_IAAS_SPLITS["train"]
             cal_tasks = CLOUD_IAAS_SPLITS["cal"]
-            tau_t0_grid = TAU_T0_GRID
-            tau_esc_grid = TAU_ESC_GRID
-            tau_write_grid = TAU_WRITE_GRID
-            tau_margin_grid = TAU_MARGIN_GRID
+            tau_t0_grid = list(cfg.calibration.tau_t0_grid)
+            tau_esc_grid = list(cfg.calibration.tau_esc_grid)
+            tau_write_grid = list(cfg.calibration.tau_write_grid)
+            tau_margin_grid = list(cfg.calibration.tau_margin_grid)
 
         t2_ctrl = AgentController(
             backend=t2_backend,
@@ -149,9 +151,10 @@ def main() -> int:
         train_queries = _task_queries(train_tasks)
         cal_queries = _task_queries(cal_tasks)
 
+        print(f"[04] Pre-fetching Tier 1/2 for {len(train_queries)} train + {len(cal_queries)} cal queries...", flush=True)
         t1_preds: Dict[str, Any] = {}
         t2_preds: Dict[str, Any] = {}
-        for _, q_text, _ in train_queries:
+        for idx_q, (_, q_text, _) in enumerate(train_queries, 1):
             embedder.embed(q_text)
             if q_text not in t1_preds:
                 t1_preds[q_text] = t1_cache.predict(t1_model, q_text, attrs, tool_menu, s_hash)
@@ -167,9 +170,13 @@ def main() -> int:
                     cfg.llm.temperature,
                     strategy_override=None,
                 )
-        for _, q_text, _ in cal_queries:
+            if idx_q % 15 == 0 or idx_q == len(train_queries):
+                print(f"[04] Train prefetch: {idx_q}/{len(train_queries)}", flush=True)
+        for idx_q, (_, q_text, _) in enumerate(cal_queries, 1):
             if q_text not in t1_preds:
                 t1_preds[q_text] = t1_cache.predict(t1_model, q_text, attrs, tool_menu, s_hash)
+            if idx_q % 30 == 0 or idx_q == len(cal_queries):
+                print(f"[04] Cal prefetch: {idx_q}/{len(cal_queries)}", flush=True)
 
         # Precompute per-(query, pool) regret/w_mae on Train for T2 CRC diagnostics
         t2_eval: Dict[Tuple[str, int], Tuple[float, float]] = {}
@@ -195,7 +202,7 @@ def main() -> int:
                 for pool_idx, pool in enumerate(cal_pools):
                     s1 = score_pool(pool, p1.weights, select_mcdm_strategy(p1.strategy, pool_perceptions[pool_idx]))
                     reg1 = regret(pool.df, s1, task.weights, attrs)
-                    err = 1.0 if reg1 > 0.01 else 0.0
+                    err = 1.0 if reg1 > cfg.eval.write_back_poison_regret_threshold else 0.0
                     fam_pool_errs.append(err)
                     cal_confs_list.append(float(p1.confidence))
                     cal_errs_list.append(err)
@@ -225,13 +232,13 @@ def main() -> int:
 
         def _eval_train_cv_point(policy: str, tau_t0: float, tau_esc: float, tau_write: float) -> Dict[str, Any]:
             t2_esc_errs = [
-                1.0 if t2_eval[(q_text, p_i)][0] > 0.01 else 0.0
+                1.0 if t2_eval[(q_text, p_i)][0] > cfg.eval.write_back_poison_regret_threshold else 0.0
                 for p_i in range(len(cal_pools))
                 for _, q_text, _ in train_queries
                 if t1_preds[q_text].confidence < tau_esc
             ]
             t2_crc_risk = ((sum(t2_esc_errs) + 1.0) / (len(t2_esc_errs) + 1.0)) if t2_esc_errs else 1.0
-            allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
+            allow_t2_wb = bool(cfg.cascade.allow_tier2_write_back)
 
             fold_cold_esc: List[float] = []
             fold_warm_t0_hit: List[float] = []
@@ -324,7 +331,7 @@ def main() -> int:
                         if dec.tier == "index":
                             cost = 0.0
                             warm_t0_hits += 1
-                            if reg > 0.01:
+                            if reg > cfg.eval.write_back_poison_regret_threshold:
                                 warm_poison += 1
                         elif dec.tier == "decision":
                             cost = t1_unit_cost
@@ -384,7 +391,8 @@ def main() -> int:
                 "is_synthetic_data": False,
             }
 
-        for policy in POLICIES:
+        print("[04] Running Train-CV grid search...", flush=True)
+        for policy in cfg.calibration.policies:
             for tau_t0 in tau_t0_grid:
                 for tau_esc in tau_esc_grid:
                     write_grid = [tau_esc] if policy == "ungated" else [tw for tw in tau_write_grid if tw >= tau_esc]
@@ -392,21 +400,30 @@ def main() -> int:
                         write_grid = [tau_esc]
                     for tau_write in write_grid:
                         grid_rows.append(_eval_train_cv_point(policy, tau_t0, tau_esc, tau_write))
+                        if len(grid_rows) % 25 == 0:
+                            print(f"[04] Grid points evaluated: {len(grid_rows)}", flush=True)
 
         grid_df = pd.DataFrame(grid_rows)
         runs_dir = Path(args.runs_dir) if args.runs_dir else Path(cfg.paths.runs_dir)
         runs_dir.mkdir(parents=True, exist_ok=True)
-        grid_out = runs_dir / "stage4_calibration_grid.csv"
+        grid_out = runs_dir / "calibration_grid.csv"
         grid_df.to_csv(grid_out, index=False)
 
         gated = grid_df[grid_df["write_back_policy"] == "gated"].copy()
-        gated["esc_dist"] = (gated["cold_t2_escalation_rate"] - (1.0 / 3.0)).abs()
-        crc_safe = gated[gated["write_back_poison_rate"] <= 0.01]
+        crc_safe = gated[gated["write_back_poison_rate"] <= cfg.calibration.max_write_back_poison_rate]
         pool_sel = crc_safe if len(crc_safe) > 0 else gated
-        best = pool_sel.sort_values(
-            by=["hard_regret", "warm_lat_p50_ms", "cost_per_1k_usd", "hard_w_mae", "esc_dist"],
-            ascending=[True, True, True, True, True],
-        ).iloc[0]
+        t2_cap = float(cfg.calibration.max_t2_escalation_rate)
+        t2_safe = pool_sel[pool_sel["cold_t2_escalation_rate"] <= t2_cap]
+        if len(t2_safe) > 0:
+            best = t2_safe.sort_values(
+                by=["hard_regret", "warm_lat_p50_ms", "cost_per_1k_usd", "hard_w_mae"],
+                ascending=[True, True, True, True],
+            ).iloc[0]
+        else:
+            best = pool_sel.sort_values(
+                by=["cold_t2_escalation_rate", "hard_regret", "warm_lat_p50_ms"],
+                ascending=[True, True, True],
+            ).iloc[0]
 
         t1_local = LocalEmbeddingTier1(
             embedder=embedder,
@@ -419,7 +436,11 @@ def main() -> int:
         best_tau_t0 = float(best["tau_t0"])
         best_tau_write_grid = float(best["tau_write"])
         target_cost_1k = float(cfg.pricing.tier1_per_1k_calls_usd)
-        cm_grid = [0.40, 0.50, 0.60, 0.80] if args.dry_run else sorted(set(TAU_ESC_GRID) | {0.35, 0.40, 0.45})
+        cm_grid = (
+            list(cfg.calibration.dry_run_cost_matched_grid)
+            if args.dry_run
+            else sorted(set(cfg.calibration.tau_esc_grid) | set(cfg.calibration.cost_matched_tau_extra))
+        )
         cm_rows: List[Dict[str, Any]] = []
         existing_cm = gated[(gated["tau_t0"] == best_tau_t0) & (gated["tau_write"] == best_tau_write_grid)]
         existing_by_tau = {round(float(r["tau_t1"]), 4): r.to_dict() for _, r in existing_cm.iterrows()}
@@ -554,7 +575,7 @@ def main() -> int:
             "hard_w_mae": float(best["hard_w_mae"]),
             "cost_per_1k_usd": float(best["cost_per_1k_usd"]),
         }
-        locked_out = runs_dir / "stage4_locked_params.json"
+        locked_out = runs_dir / "locked_params.json"
         locked_out.write_text(json.dumps(locked, indent=2), encoding="utf-8")
 
         print("\n=== Stage 4 Calibration: Locked Operating Point (Gated) ===")

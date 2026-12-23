@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
@@ -12,29 +13,34 @@ import numpy as np
 import pandas as pd
 from tabulate import tabulate
 
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from _common import build_t1_cloud_model
 from _dry_run import DryRunEmbedder, DryRunSystem1
-from cascade_qos.config import load_config
-from cascade_qos.data.preprocessing import normalize_benefit_oriented
-from cascade_qos.data.tasks import (
+from scripts.config import load_config
+from scripts.data.preprocessing import normalize_benefit_oriented
+from scripts.data.tasks import (
     WSDREAM_ATTRIBUTE_COLUMNS,
     WSDREAM_GLOBAL_FIXED_WEIGHTS,
     WSDREAM_TASK_LOOKUP_TABLE,
     WSDREAM_TASK_PROFILES,
     get_wsdream_lookup_weights,
 )
-from cascade_qos.data.wsdream import load_wsdream_dataset2_long
-from cascade_qos.eval.drift import wsdream2_to_drift_sequence
-from cascade_qos.eval.metrics import cumulative_drift_regret
-from cascade_qos.mcdm.topsis import topsis
-from cascade_qos.tiers.cascade import CascadeController
-from cascade_qos.tiers.rate_limit import RateLimiter
-from cascade_qos.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
-from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
-from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
-from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
-from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
-from cascade_qos.tiers.tier2_cache import Tier2LLMCache
-from cascade_qos.types import CandidatePool
+from scripts.data.wsdream import load_wsdream_dataset2_long
+from scripts.eval.drift import wsdream2_to_drift_sequence
+from scripts.eval.metrics import cumulative_drift_regret
+from scripts.mcdm.topsis import topsis
+from scripts.tiers.cascade import CascadeController
+from scripts.tiers.rate_limit import RateLimiter
+from scripts.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
+from scripts.tiers.tier1_cache import Tier1DecisionCache, schema_hash
+from scripts.tiers.tier1_gemini_decision import GeminiDecisionModel
+from scripts.tiers.backends import MockBackend, build_backend_from_config
+from scripts.tiers.reasoners import AgentController, DirectWeightReasoner
+from scripts.tiers.tier2_cache import Tier2LLMCache
+from scripts.types import CandidatePool
 
 
 def main() -> int:
@@ -42,26 +48,33 @@ def main() -> int:
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--n-trials", type=int, default=None)
-    parser.add_argument("--n-rounds", type=int, default=20)
-    parser.add_argument("--pool-size", type=int, default=20)
-    parser.add_argument("--base-seed", type=int, default=9000)
+    parser.add_argument("--n-rounds", type=int, default=None)
+    parser.add_argument("--pool-size", type=int, default=None)
+    parser.add_argument("--base-seed", type=int, default=None)
     parser.add_argument("--runs-dir", type=str, default=None)
-    parser.add_argument("--locked-params", default="results/runs/stage4_locked_params.json")
-    parser.add_argument("--t1-cache", default="results/cache/tier1_decision_cache.jsonl")
-    parser.add_argument("--t2-cache", default="results/cache/tier2_llm_cache.jsonl")
+    parser.add_argument("--locked-params", default=None)
+    parser.add_argument("--t1-cache", default=None)
+    parser.add_argument("--t2-cache", default=None)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    locked_p = Path(args.locked_params)
+    locked_p = Path(args.locked_params or cfg.paths.locked_params_path)
+    t1_cache_path = args.t1_cache or cfg.paths.t1_cache_path
+    t2_cache_path = args.t2_cache or cfg.paths.t2_cache_path
     locked = json.loads(locked_p.read_text(encoding="utf-8")) if locked_p.exists() else {}
     tau_t0 = float(locked.get("tau_t0_star", cfg.cascade.similarity_threshold))
     tau_t1 = float(locked.get("tau_t1_star", cfg.cascade.confidence_threshold))
     tau_write = float(locked.get("tau_write_star", cfg.cascade.write_back_confidence_threshold))
-    allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
+    allow_t2_wb = bool(cfg.cascade.allow_tier2_write_back)
 
-    n_trials = args.n_trials if args.n_trials is not None else (2 if args.dry_run else 10)
-    n_rounds = 6 if args.dry_run else args.n_rounds
-    pool_size = args.pool_size
+    n_trials = args.n_trials if args.n_trials is not None else (
+        cfg.wsdream.dry_run_n_trials if args.dry_run else cfg.wsdream.n_trials
+    )
+    n_rounds = args.n_rounds if args.n_rounds is not None else (
+        cfg.wsdream.dry_run_n_rounds if args.dry_run else cfg.wsdream.n_rounds
+    )
+    pool_size = args.pool_size if args.pool_size is not None else cfg.wsdream.pool_size
+    base_seed = args.base_seed if args.base_seed is not None else cfg.wsdream.seed
     degrade_start = max(1, n_rounds // 3)
 
     ws2_dir = Path(cfg.paths.data_dir) / "raw" / "wsdream2"
@@ -72,8 +85,9 @@ def main() -> int:
 
     rt_df = load_wsdream_dataset2_long(rt_path, "response_time")
     tp_df = load_wsdream_dataset2_long(tp_path, "throughput")
-    rt_users = wsdream2_to_drift_sequence(rt_df, list(range(min(100, pool_size * 3))), value_col="response_time")
-    tp_users = wsdream2_to_drift_sequence(tp_df, list(range(min(100, pool_size * 3))), value_col="throughput")
+    max_users = min(cfg.wsdream.max_drift_users, pool_size * 3)
+    rt_users = wsdream2_to_drift_sequence(rt_df, list(range(max_users)), value_col="response_time")
+    tp_users = wsdream2_to_drift_sequence(tp_df, list(range(max_users)), value_col="throughput")
     common_users = sorted(set(rt_users.keys()) & set(tp_users.keys()))
     if not common_users:
         raise RuntimeError("No common users found in WS-DREAM #2 raw data")
@@ -99,21 +113,10 @@ def main() -> int:
         else:
             embedder = SentenceTransformerEmbedder(cfg.cascade.embedder_model)
             embedder.warmup()
-            t1_model = GeminiDecisionModel(
-                model_id=cfg.cascade.gemini_decision_model,
-                api_version=cfg.cascade.gemini_decision_api_version,
-                api_key_env=cfg.cascade.gemini_decision_api_key_env,
-                mode="choice",
-                confidence_agg=cfg.cascade.confidence_agg,
-                qos_archetypes=archetypes,
-                rate_limiter=RateLimiter(cfg.rate_limit.tier1_min_interval_s),
-                max_retries=cfg.rate_limit.max_retries,
-                backoff_base_s=cfg.rate_limit.backoff_base_s,
-                backoff_max_s=cfg.rate_limit.backoff_max_s,
-            )
-            t1_cache = Tier1DecisionCache(args.t1_cache)
+            t1_model = build_t1_cloud_model(cfg, archetypes)
+            t1_cache = Tier1DecisionCache(t1_cache_path)
             t2_backend = build_backend_from_config(cfg.llm, rate_limit=cfg.rate_limit)
-            t2_cache = Tier2LLMCache(args.t2_cache)
+            t2_cache = Tier2LLMCache(t2_cache_path)
 
         t2_ctrl = AgentController(
             backend=t2_backend,
@@ -141,7 +144,7 @@ def main() -> int:
             w_vec = np.array([ref_w[c] for c in ws_attrs], dtype=float)
             lu_w = get_wsdream_lookup_weights(prof.key)
             for trial_i in range(n_trials):
-                trial_seed = args.base_seed + trial_i
+                trial_seed = base_seed + trial_i
                 uid = common_users[trial_i % len(common_users)]
                 rt_mat = rt_users[uid].iloc[:n_rounds, :pool_size]
                 tp_mat = tp_users[uid].iloc[:n_rounds, :pool_size]
@@ -230,7 +233,7 @@ def main() -> int:
 
         runs_dir = Path(args.runs_dir) if args.runs_dir else Path(cfg.paths.runs_dir)
         runs_dir.mkdir(parents=True, exist_ok=True)
-        out_path = runs_dir / "stage4_wsdream2_real_drift.csv"
+        out_path = runs_dir / "wsdream2_real_drift.csv"
         df = pd.DataFrame(rows)
         df.to_csv(out_path, index=False)
 

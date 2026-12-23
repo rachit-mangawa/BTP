@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
@@ -11,18 +12,20 @@ from typing import Any, Dict, List
 import pandas as pd
 from tabulate import tabulate
 
-from cascade_qos.config import load_config
-from cascade_qos.data.cloud_iaas import (
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from scripts.config import load_config
+from scripts.data.cloud_iaas import (
     VANTAGE_URLS,
     build_cloud_iaas_catalog,
     download_cloud_iaas,
     load_cloud_iaas,
 )
-from cascade_qos.data.preprocessing import normalize_benefit_oriented
-from cascade_qos.data.qws import QWS_PRIMARY_URL, download_qws, load_qws
-from cascade_qos.data.tasks import WSDREAM_ATTRIBUTE_COLUMNS
-from cascade_qos.data.wsdream import WSDREAM2_ZENODO_RECORD_URL, download_wsdream_dataset2
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, QWS_ATTRIBUTE_COLUMNS
+from scripts.data.tasks import WSDREAM_ATTRIBUTE_COLUMNS
+from scripts.data.wsdream import WSDREAM2_ZENODO_RECORD_URL, download_wsdream_dataset2
+from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
 
 def _sha256_file(path: Path) -> str:
@@ -130,9 +133,9 @@ def _prepare_qws(data_dir: Path, force: bool, verify_only: bool) -> Dict[str, An
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Prepare and verify real datasets for cascade_qos.")
+    parser = argparse.ArgumentParser(description="Prepare and verify real datasets for scripts.")
     parser.add_argument("--config", default="config.yaml")
-    parser.add_argument("--dataset", choices=["all", "cloud_iaas", "wsdream2", "qws"], default="all")
+    parser.add_argument("--dataset", choices=["all", "cloud_iaas", "wsdream2"], default="all")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_args()
@@ -143,11 +146,10 @@ def main() -> int:
     processed_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = processed_dir / "manifest.json"
 
-    targets = ["cloud_iaas", "wsdream2", "qws"] if args.dataset == "all" else [args.dataset]
+    targets = ["cloud_iaas", "wsdream2"] if args.dataset == "all" else [args.dataset]
     handlers = {
         "cloud_iaas": _prepare_cloud_iaas,
         "wsdream2": _prepare_wsdream2,
-        "qws": _prepare_qws,
     }
 
     existing_manifest: Dict[str, Any] = {}

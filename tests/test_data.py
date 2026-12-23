@@ -4,21 +4,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from cascade_qos.config import load_config
-from cascade_qos.data.preprocessing import (
+from scripts.config import load_config
+from scripts.data.preprocessing import (
     impute_missing,
     inject_missingness,
     normalize_benefit_oriented,
     sample_candidate_pool,
 )
-from cascade_qos.data.qws import (
-    QWS_EXPECTED_ROW_COUNT,
-    generate_synthetic_qws,
-    load_qws,
-    load_qws_normalized,
-    parse_qws_text,
-)
-from cascade_qos.data.tasks import (
+from scripts.data.tasks import (
     GLOBAL_FIXED_WEIGHTS,
     HELD_OUT_TASKS,
     TASK_LOOKUP_TABLE,
@@ -32,55 +25,21 @@ from cascade_qos.data.tasks import (
     get_wsdream_lookup_weights,
     nearest_profile_key,
 )
-from cascade_qos.data.wsdream import (
+from scripts.data.wsdream import (
     aggregate_wsdream2_file,
     load_wsdream_dataset1,
     wsdream1_to_candidate_pool,
 )
-from cascade_qos.tiers.validation import default_degenerate_threshold
-from cascade_qos.types import COST_ATTRIBUTES, QWS_ATTRIBUTE_COLUMNS
+from scripts.tiers.validation import default_degenerate_threshold
+from scripts.types import COST_ATTRIBUTES, QWS_ATTRIBUTE_COLUMNS
 
 
 def test_load_default_config():
     cfg = load_config("config.yaml")
     assert cfg.llm.provider in {"nvidia_nim", "groq", "gemini", "openai", "anthropic", "ollama"}
-    assert cfg.cascade.tier1_backend in {"gemini_decision", "laya"}
+    assert cfg.cascade.tier1_backend in {"gemini_decision", "laya", "openai_compat", "nvidia_nim", "groq", "openai", "ollama"}
     assert cfg.cascade.similarity_threshold == 0.85
-    assert cfg.protocol.drift.static_reevaluation_period == 1
-
-
-def test_parse_qws_embedded_comma_and_comments():
-    row1 = "100,95,10,90,80,85,80,10,50,SvcA,http://example.com/viewrep/~raw,r=1.2/a.wsdl"
-    row2 = "200,90,5,85,75,80,75,20,40,SvcB,http://example.com/b.wsdl"
-    with pytest.warns(UserWarning):
-        df = parse_qws_text(f"## comment\n\n{row1}\n# another\n{row2}\n")
-    assert len(df) == 2
-    assert df.iloc[0]["wsdl_address"] == "http://example.com/viewrep/~raw,r=1.2/a.wsdl"
-    assert df.index.is_unique
-
-
-def test_parse_qws_malformed_row_and_non_numeric_raises():
-    with pytest.warns(UserWarning), pytest.raises(ValueError, match="11 fields"):
-        parse_qws_text("1,2,3,4,5\n")
-    bad_num = "not_a_num,95,10,90,80,85,80,10,50,SvcA,http://example.com/a.wsdl"
-    with pytest.warns(UserWarning), pytest.raises(ValueError):
-        parse_qws_text(bad_num + "\n")
-
-
-def test_real_qws_row_count(real_qws_path):
-    if not real_qws_path.exists():
-        pytest.skip("Real QWS file not present")
-    df = load_qws(real_qws_path)
-    assert len(df) == QWS_EXPECTED_ROW_COUNT
-    assert list(df[QWS_ATTRIBUTE_COLUMNS].columns) == QWS_ATTRIBUTE_COLUMNS
-
-
-def test_load_qws_normalized_synthetic_fallback(tmp_path):
-    df, is_synth = load_qws_normalized(tmp_path, allow_synthetic=True)
-    assert is_synth is True
-    assert len(df) == 100
-    with pytest.raises(FileNotFoundError):
-        load_qws_normalized(tmp_path, allow_synthetic=False)
+    assert cfg.drift.static_reevaluation_period == 1
 
 
 def test_normalization_cost_inversion_and_zero_variance(synthetic_qws_raw):
@@ -126,12 +85,6 @@ def test_imputation_missingness_and_sampling(synthetic_qws_normalized):
         sample_candidate_pool(synthetic_qws_normalized, n=len(synthetic_qws_normalized) + 1, seed=0)
     p_rep = sample_candidate_pool(synthetic_qws_normalized, n=len(synthetic_qws_normalized) + 5, seed=0, replace=True)
     assert len(p_rep) == len(synthetic_qws_normalized) + 5
-
-
-def test_synthetic_unique_ids():
-    df = generate_synthetic_qws(50, seed=9)
-    assert df["is_synthetic"].all()
-    assert df["service_id"].is_unique
 
 
 def test_lookup_tables_and_wsdream_profiles():
@@ -191,7 +144,7 @@ def test_wsdream_loaders(tmp_path):
 
 
 def test_cloud_iaas_tasks_and_lookup_fallback(tmp_path):
-    from cascade_qos.data.tasks import (
+    from scripts.data.tasks import (
         CLOUD_IAAS_GLOBAL_FIXED_WEIGHTS,
         CLOUD_IAAS_TASKS,
         GLOBAL_FIXED_WEIGHTS,
@@ -200,9 +153,9 @@ def test_cloud_iaas_tasks_and_lookup_fallback(tmp_path):
         get_cloud_iaas_lookup_weights,
         get_lookup_weights,
     )
-    from cascade_qos.eval.metrics import attribute_failure_mode
-    from cascade_qos.tiers.tier0_index import SemanticIndex
-    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+    from scripts.eval.metrics import attribute_failure_mode
+    from scripts.tiers.tier0_index import SemanticIndex
+    from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
     assert len(CLOUD_IAAS_TASKS) == 24
     assert sum(1 for t in CLOUD_IAAS_TASKS if t.tier == "easy") == 8
@@ -241,8 +194,8 @@ def test_cloud_iaas_tasks_and_lookup_fallback(tmp_path):
 def test_family_disjoint_split_has_zero_overlap():
     from scipy.optimize import linprog
 
-    from cascade_qos.data.tasks import CLOUD_IAAS_LOOKUP_TABLE, CLOUD_IAAS_SPLITS
-    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+    from scripts.data.tasks import CLOUD_IAAS_LOOKUP_TABLE, CLOUD_IAAS_SPLITS
+    from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
     assert set(CLOUD_IAAS_SPLITS.keys()) == {"train", "cal", "test"}
 

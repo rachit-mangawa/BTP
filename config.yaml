@@ -1,20 +1,99 @@
-# 3-Tier Cascade QoS Service Selection configuration.
+# =============================================================================
+# 3-Tier Cascade QoS Service Selection Configuration
+# =============================================================================
+# Single source of truth for all pipeline stages, models, intervals, retries,
+# dataset sizes, calibration grids, and figure outputs.
+# Ordered to match execution flow:
+#   1. Paths & Data (00_prepare_data)
+#   2. Cascade Architecture (Tier 0 -> Tier 1 -> Tier 2 -> Agent -> Rate Limit -> Pricing)
+#   3. Pipeline Stages (01 -> 09)
+#
 # Pass --config path/to/file.yaml to any script in scripts/.
 
+# =============================================================================
+# 1. Paths & Data (00_prepare_data.py)
+# =============================================================================
+paths:
+  data_dir: data
+  memory_path: memory_store/agent_memory.jsonl
+  wsdream_memory_path: memory_store/agent_memory_wsdream.jsonl
+  cloud_iaas_memory_path: memory_store/agent_memory_cloud_iaas.jsonl
+  cache_dir: results/cache
+  t1_cache_path: results/cache/tier1_decision_cache.jsonl
+  t2_cache_path: results/cache/tier2_llm_cache.jsonl
+  locked_params_path: results/runs/locked_params.json
+  runs_dir: results/runs
+  tables_dir: results/tables
+  figures_dir: results/figures
+  smoke_dir: results/smoke
+
+cloud_iaas:
+  n_pools: 30
+  pool_size: 200
+  seed: 7000
+  baselines_temperature: 0.1       # used by 01_local_baselines.py
+  cloud_iaas_archetypes:
+    compute_heavy:
+      description: "CPU-bound compilation, scientific simulation, or API workers needing high vCPU count and predictable on-demand pricing."
+      weights: {vcpu: 0.45, memory_gb: 0.15, gpu_count: 0.02, network_gbps: 0.08, storage_gb: 0.05, on_demand_usd_hr: 0.20, spot_usd_hr: 0.05}
+    memory_optimized:
+      description: "In-memory databases, Redis caches, or large graph analytics requiring high RAM capacity with steady uptime."
+      weights: {vcpu: 0.15, memory_gb: 0.48, gpu_count: 0.02, network_gbps: 0.07, storage_gb: 0.06, on_demand_usd_hr: 0.17, spot_usd_hr: 0.05}
+    gpu_accelerated:
+      description: "Deep learning training, LLM inference, or CUDA rendering workloads prioritizing GPU count and memory."
+      weights: {vcpu: 0.12, memory_gb: 0.18, gpu_count: 0.48, network_gbps: 0.08, storage_gb: 0.04, on_demand_usd_hr: 0.05, spot_usd_hr: 0.05}
+    low_cost_batch:
+      description: "Fault-tolerant, preemptible batch jobs or CI runners optimizing for the lowest spot and on-demand hourly cost."
+      weights: {vcpu: 0.16, memory_gb: 0.08, gpu_count: 0.02, network_gbps: 0.04, storage_gb: 0.05, on_demand_usd_hr: 0.25, spot_usd_hr: 0.40}
+    high_network_io:
+      description: "Distributed proxies, ingress gateways, or real-time stream routers demanding high network bandwidth."
+      weights: {vcpu: 0.20, memory_gb: 0.12, gpu_count: 0.02, network_gbps: 0.46, storage_gb: 0.05, on_demand_usd_hr: 0.10, spot_usd_hr: 0.05}
+    storage_intensive:
+      description: "Search indexing, time-series ingestion, or local scratch analytics needing large fast local NVMe storage."
+      weights: {vcpu: 0.12, memory_gb: 0.18, gpu_count: 0.02, network_gbps: 0.10, storage_gb: 0.43, on_demand_usd_hr: 0.10, spot_usd_hr: 0.05}
+    balanced_general:
+      description: "General-purpose or hybrid cloud workloads balancing compute, memory, network, storage, and hourly pricing."
+      weights: {vcpu: 0.20, memory_gb: 0.20, gpu_count: 0.05, network_gbps: 0.15, storage_gb: 0.10, on_demand_usd_hr: 0.15, spot_usd_hr: 0.15}
+
+wsdream:
+  n_pools: 30
+  pool_size: 20
+  min_observations: 30             # min valid user observations per service
+  seed: 9000
+  n_trials: 10                     # used by 07_eval_drift.py
+  n_rounds: 20
+  max_drift_users: 100
+  dry_run_n_trials: 2
+  dry_run_n_rounds: 6
+
+# =============================================================================
+# 2. Cascade Architecture: Tier 0 -> Tier 1 -> Tier 2
+# =============================================================================
 cascade:
-  tier1_backend: gemini_decision   # gemini_decision | laya
+  # --- Tier 0: Semantic Index & Cache Lookup ---
   embedder_model: all-MiniLM-L6-v2
-  similarity_threshold: 0.85       # Tier 0 SemanticIndex cosine threshold
-  confidence_threshold: 0.70       # Tier 1 escalation gate tau_esc (escalates to Tier 2 below this)
-  write_back_confidence_threshold: 0.80  # Tier 1 write-back gate tau_write (writes to Tier 0 at/above this)
-  confidence_agg: mean             # min | mean across the 10 Tier 1 sub-queries
-  write_back_tier1: true           # cache accepted Tier 1 decisions into Tier 0
-  gemini_decision_model: gemini-decision-1
+  ablation_embedder_models: [all-MiniLM-L6-v2, BAAI/bge-small-en-v1.5]
+  similarity_threshold: 0.85       # Tier 0 SemanticIndex cosine threshold (tau_T0)
+
+  # --- Tier 1: Decision Model (Google Gemini Decision API) ---
+  # tier1_backend: gemini_decision | openai_compat | laya
+  tier1_backend: gemini_decision
+  gemini_decision_model: gemini-decision-2
   gemini_decision_api_version: v1beta
   gemini_decision_api_key_env: GEMINI_API_KEY
   gemini_decision_mode: choice     # choice | score
   gemini_decision_score_levels: 5
+
+  # --- Tier 1 Gating & Write-Back ---
+  confidence_threshold: 0.70       # Tier 1 escalation gate tau_esc (escalates to Tier 2 below this)
+  write_back_confidence_threshold: 0.80  # Tier 1 write-back gate tau_write (writes to Tier 0 at/above this)
+  confidence_agg: mean             # min | mean across Tier 1 sub-queries
+  write_back_tier1: true           # cache accepted Tier 1 decisions into Tier 0
+  allow_tier2_write_back: false    # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
+
+  # --- Tier 1 Fallback (local Laya model; set tier1_backend: laya) ---
   laya_model_id: convaiinnovations/laya
+
   qos_archetypes:
     high_throughput_streaming:
       description: "Real-time video/audio streaming or live feeds prioritizing sustained throughput and low latency over rare silent retries."
@@ -39,66 +118,145 @@ cascade:
       weights: {response_time: 0.15, availability: 0.15, throughput: 0.15, successability: 0.13, reliability: 0.15, compliance: 0.08, best_practices: 0.07, latency: 0.08, documentation: 0.04}
 
 llm:
+  # --- Tier 2: Reasoner LLM (NVIDIA NIM 40 RPM -> Groq -> Gemini fallback chain) ---
   # Active provider: nvidia_nim | gemini | groq | openai | anthropic | ollama | mock
-  provider: gemini
-  model: gemini-2.5-flash
-  base_url: https://generativelanguage.googleapis.com/v1beta/openai/
-  api_key_env: GEMINI_API_KEY
+  provider: groq
+  model: openai/gpt-oss-20b
+  base_url: https://api.groq.com/openai/v1
+  api_key_env: GROQ_API_KEY
+  rpm_limit: 30
+  enable_thinking: false
   temperature: 0.0
   max_tokens: 1000
-  timeout_s: 120.0
+  timeout_s: 30.0
+  fallback_chain:
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-lightning-30b-a3b
+      base_url: https://integrate.api.nvidia.com/v1
+      api_key_env: NVIDIA_API_KEY
+      rpm_limit: 40
+      timeout_s: 45.0
+    - provider: gemini
+      model: gemini-2.5-flash
+      base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+      api_key_env: GEMINI_API_KEY
+      timeout_s: 45.0
 
-  # --- Provider Presets (uncomment to switch) ---
-  # provider: gemini
-  # model: gemini-4-hydrogen
-  # base_url: https://generativelanguage.googleapis.com/v1beta/openai/
-  # api_key_env: GEMINI_API_KEY
+  # --- Provider & Model Presets (uncomment to switch) ---
+  # Google Gemini:
+  #   provider: gemini
+  #   model: gemini-2.5-flash
+  #   base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+  #   api_key_env: GEMINI_API_KEY
   #
-  # provider: groq
-  # model: openai/gpt-oss-120b
-  # base_url: https://api.groq.com/openai/v1
-  # api_key_env: GROQ_API_KEY
+  # Groq (on-demand):
+  #   provider: groq
+  #   model: openai/gpt-oss-20b
+  #   base_url: https://api.groq.com/openai/v1
+  #   api_key_env: GROQ_API_KEY
   #
-  # provider: ollama
-  # model: qwen2.5:1.5b
-  # base_url: http://localhost:11434
-  # api_key_env: ""
-
-rate_limit:
-  tier1_min_interval_s: 0.35       # safe under 200 RPM
-  tier2_min_interval_s: 1.0        # Gemini API tier 2 pacing
-  max_retries: 5
-  backoff_base_s: 2.0
-  backoff_max_s: 60.0
-
-paths:
-  data_dir: data
-  memory_path: memory_store/agent_memory.jsonl
-  wsdream_memory_path: memory_store/agent_memory_wsdream.jsonl
-  cloud_iaas_memory_path: memory_store/agent_memory_cloud_iaas.jsonl
-  runs_dir: results/runs
-  tables_dir: results/tables
-  figures_dir: results/figures
+  # Ollama (local):
+  #   provider: ollama
+  #   model: qwen2.5:1.5b
+  #   base_url: http://localhost:11434
+  #   api_key_env: ""
 
 agent:
   k_memory: 3
   tool_menu: [weighted_sum, topsis, skyline_then_topsis]
 
+rate_limit:
+  tier1_min_interval_s: 0.15       # Tier 1 pacing
+  tier2_min_interval_s: 0.0        # No artificial sleep on Tier 2; FallbackBackend enforces per-minute RPM quota
+  max_retries: 2
+  backoff_base_s: 0.5
+  backoff_max_s: 5.0
+
+pricing:
+  default_input_per_1m_usd: 0.40
+  default_output_per_1m_usd: 0.40
+  tier1_per_1k_calls_usd: 0.05
+  models:
+    "nvidia/nemotron-3.5-lightning-30b-a3b": {input_per_1m_usd: 0.15, output_per_1m_usd: 0.15}
+    "nvidia/nemotron-3.5-bolt-e4b": {input_per_1m_usd: 0.10, output_per_1m_usd: 0.10}
+    "nvidia/nemotron-3-ultra-550b-a55b": {input_per_1m_usd: 0.40, output_per_1m_usd: 0.40}
+    "openai/gpt-oss-120b": {input_per_1m_usd: 0.15, output_per_1m_usd: 0.60}
+    "openai/gpt-oss-20b": {input_per_1m_usd: 0.075, output_per_1m_usd: 0.30}
+    "gemini-4-hydrogen": {input_per_1m_usd: 0.15, output_per_1m_usd: 0.60}
+    "gemini-2.5-flash": {input_per_1m_usd: 0.15, output_per_1m_usd: 0.60}
+    "qwen2.5:1.5b": {input_per_1m_usd: 0.0, output_per_1m_usd: 0.0}
+
+# =============================================================================
+# 3. Pipeline Stages (04_calibrate_crc -> 09_generate_figures)
+# =============================================================================
+
+# --- Stage 04: CRC & Threshold Calibration (04_calibrate_crc.py) ---
+calibration:
+  n_pools: 10
+  dry_run_n_pools: 2
+  seed_offset: 0
+  tau_esc_grid: [0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.70]
+  dry_run_tau_esc_grid: [0.60, 0.80]
+  cost_matched_tau_extra: [0.35, 0.40, 0.45]
+  dry_run_cost_matched_grid: [0.40, 0.50, 0.60, 0.80]
+  tau_write_grid: [0.70, 0.75, 0.80, 0.85, 0.90]
+  dry_run_tau_write_grid: [0.70, 0.85]
+  tau_t0_grid: [0.75, 0.80, 0.85, 0.90]
+  tau_margin_grid: [0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.15, 0.20]
+  policies: [ungated, gated]
+  crc_alphas: [0.01, 0.02, 0.05]
+  crc_primary_alpha: 0.05
+  max_write_back_poison_rate: 0.01
+  max_t2_escalation_rate: 0.05
+  local_margin_threshold: 0.12
+
+# --- Stage 05: Held-Out Cascade Evaluation (05_eval_cascade.py) ---
 eval:
   n_pools: 30
+  test_n_pools: 20
+  test_seed_offset: 10
+  dry_run_n_pools: 2
+  n_stream_seeds: 5
   pool_size: 20
   n_passes: 2                      # pass 0 = cold, pass 1 = warm
   seed: 1000
+  stream_seed_offset: 1000
+  top1_hit_regret_tol: 1.0e-9
+  write_back_poison_regret_threshold: 0.01
   silent_mistake_regret_threshold: 0.05
   include_paraphrased_warm: true
   paraphrases_per_task: 2
   bootstrap_resamples: 1000
   bootstrap_seed: 42
 
+# --- Stage 06: Stress Tests (06_eval_stress.py) ---
+scalability:
+  pool_sizes: [25, 100, 500, 2507]
+  n_repeats: 3
+  dry_run_n_repeats: 1
+  seed: 2000
+
+missingness:
+  fractions: [0.0, 0.10, 0.25]
+  imputation_strategy: column_mean
+  n_pools: 5
+  dry_run_n_pools: 2
+  pool_size: 20
+  seed: 3000
+
+online_stream:
+  n_requests: 60
+  dry_run_n_requests: 20
+  rolling_window: 10
+  seed: 4000
+
+# --- Stage 07: Temporal Drift Evaluation (07_eval_drift.py) ---
 drift:
   n_trials: 10
+  dry_run_n_trials: 2
   pool_size: 20
   drift_rounds: 20
+  dry_run_rounds: 6
   degrade_start_round: 8
   static_reevaluation_period: 1    # equal K=1 cadence across baselines & cascade
   degradation_profile: sudden      # sudden | gradual | sudden_then_recover
@@ -106,84 +264,17 @@ drift:
   degradation_magnitude: 0.75
   seed: 5000
 
+# --- Stage 08: Tier 2 Stability Evaluation (08_eval_stability.py) ---
 stability:
   stability_repeats: 5
+  dry_run_repeats: 2
   n_tasks: 6
   pool_size: 25
   seed: 1000
   stability_temperatures: [0.0, 0.7]
 
-scalability:
-  pool_sizes: [25, 100, 500, 2507]
-  n_repeats: 3
-  seed: 2000
-
-missingness:
-  fractions: [0.0, 0.10, 0.25]
-  imputation_strategy: column_mean
-  n_pools: 5
-  pool_size: 20
-  seed: 3000
-
-online_stream:
-  n_requests: 60
-  rolling_window: 10
-  seed: 4000
-
-threshold_grid:
-  similarity_thresholds: [0.75, 0.80, 0.85, 0.90, 0.95]
-  confidence_thresholds: [0.50, 0.60, 0.70, 0.80, 0.90]
-  n_pools: 3
-  pool_size: 20
-  seed: 6000
-
-pricing:
-  default_input_per_1m_usd: 0.40
-  default_output_per_1m_usd: 0.40
-  tier1_per_1k_calls_usd: 0.05
-  models:
-    "nvidia/nemotron-3.5-bolt-e4b": {input_per_1m_usd: 0.10, output_per_1m_usd: 0.10}
-    "nvidia/nemotron-3-ultra-550b-a55b": {input_per_1m_usd: 0.40, output_per_1m_usd: 0.40}
-    "openai/gpt-oss-120b": {input_per_1m_usd: 0.15, output_per_1m_usd: 0.60}
-    "gemini-4-hydrogen": {input_per_1m_usd: 0.15, output_per_1m_usd: 0.60}
-    "gemini-2.5-flash": {input_per_1m_usd: 0.15, output_per_1m_usd: 0.60}
-    "qwen2.5:1.5b": {input_per_1m_usd: 0.0, output_per_1m_usd: 0.0}
-
+# --- Stage 09: Publication Figures (09_generate_figures.py & stage_figures) ---
 figures:
   show_titles: false
   dpi: 300
-  formats: [png]
-
-wsdream:
-  n_pools: 30
-  pool_size: 20
-  min_observations: 30             # min valid user observations per service
-  seed: 9000
-
-cloud_iaas:
-  n_pools: 30
-  pool_size: 200
-  seed: 7000
-  cloud_iaas_memory_path: memory_store/agent_memory_cloud_iaas.jsonl
-  cloud_iaas_archetypes:
-    compute_heavy:
-      description: "CPU-bound compilation, scientific simulation, or API workers needing high vCPU count and predictable on-demand pricing."
-      weights: {vcpu: 0.45, memory_gb: 0.15, gpu_count: 0.02, network_gbps: 0.08, storage_gb: 0.05, on_demand_usd_hr: 0.20, spot_usd_hr: 0.05}
-    memory_optimized:
-      description: "In-memory databases, Redis caches, or large graph analytics requiring high RAM capacity with steady uptime."
-      weights: {vcpu: 0.15, memory_gb: 0.48, gpu_count: 0.02, network_gbps: 0.07, storage_gb: 0.06, on_demand_usd_hr: 0.17, spot_usd_hr: 0.05}
-    gpu_accelerated:
-      description: "Deep learning training, LLM inference, or CUDA rendering workloads prioritizing GPU count and memory."
-      weights: {vcpu: 0.12, memory_gb: 0.18, gpu_count: 0.48, network_gbps: 0.08, storage_gb: 0.04, on_demand_usd_hr: 0.05, spot_usd_hr: 0.05}
-    low_cost_batch:
-      description: "Fault-tolerant, preemptible batch jobs or CI runners optimizing for the lowest spot and on-demand hourly cost."
-      weights: {vcpu: 0.16, memory_gb: 0.08, gpu_count: 0.02, network_gbps: 0.04, storage_gb: 0.05, on_demand_usd_hr: 0.25, spot_usd_hr: 0.40}
-    high_network_io:
-      description: "Distributed proxies, ingress gateways, or real-time stream routers demanding high network bandwidth."
-      weights: {vcpu: 0.20, memory_gb: 0.12, gpu_count: 0.02, network_gbps: 0.46, storage_gb: 0.05, on_demand_usd_hr: 0.10, spot_usd_hr: 0.05}
-    storage_intensive:
-      description: "Search indexing, time-series ingestion, or local scratch analytics needing large fast local NVMe storage."
-      weights: {vcpu: 0.12, memory_gb: 0.18, gpu_count: 0.02, network_gbps: 0.10, storage_gb: 0.43, on_demand_usd_hr: 0.10, spot_usd_hr: 0.05}
-    balanced_general:
-      description: "General-purpose or hybrid cloud workloads balancing compute, memory, network, storage, and hourly pricing."
-      weights: {vcpu: 0.20, memory_gb: 0.20, gpu_count: 0.05, network_gbps: 0.15, storage_gb: 0.10, on_demand_usd_hr: 0.15, spot_usd_hr: 0.15}
+  formats: [png, pdf]

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from cascade_qos.types import System1Proposal
+from scripts.types import System1Proposal
 
 
 class DryRunEmbedder:

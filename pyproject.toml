@@ -29,11 +29,11 @@ dependencies = [
 ]
 
 [project.scripts]
-cascade-qos-figures = "cascade_qos.analysis.stage_figures:main"
+cascade-qos-figures = "scripts.analysis.stage_figures:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["cascade_qos*"]
+include = ["scripts*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

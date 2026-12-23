@@ -3,15 +3,15 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "src"))
+sys.path.insert(0, str(PROJECT_ROOT))
 
-from cascade_qos.data.preprocessing import normalize_benefit_oriented  # noqa: E402
-from cascade_qos.data.qws import generate_synthetic_qws  # noqa: E402
-from cascade_qos.types import QWS_ATTRIBUTE_COLUMNS  # noqa: E402
+from scripts.data.preprocessing import normalize_benefit_oriented  # noqa: E402
+from scripts.types import QWS_ATTRIBUTE_COLUMNS  # noqa: E402
 
 
 @pytest.fixture
@@ -24,14 +24,13 @@ def small_2attr_pool() -> pd.DataFrame:
 
 @pytest.fixture
 def synthetic_qws_raw() -> pd.DataFrame:
-    return generate_synthetic_qws(n=200, seed=123)
+    rng = np.random.default_rng(123)
+    data = {col: rng.uniform(1.0, 100.0, size=200) for col in QWS_ATTRIBUTE_COLUMNS}
+    data["service_name"] = [f"svc_{i}" for i in range(200)]
+    data["wsdl_address"] = [f"http://example.com/svc_{i}.wsdl" for i in range(200)]
+    return pd.DataFrame(data, index=pd.Index([f"svc_{i}" for i in range(200)], name="service_id"))
 
 
 @pytest.fixture
 def synthetic_qws_normalized(synthetic_qws_raw) -> pd.DataFrame:
     return normalize_benefit_oriented(synthetic_qws_raw, QWS_ATTRIBUTE_COLUMNS)
-
-
-@pytest.fixture
-def real_qws_path() -> Path:
-    return PROJECT_ROOT / "data" / "raw" / "qws" / "QWS_Dataset_v2.txt"

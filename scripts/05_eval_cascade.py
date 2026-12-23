@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -12,8 +13,12 @@ import numpy as np
 import pandas as pd
 from tabulate import tabulate
 
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
 from _dry_run import DryRunEmbedder, DryRunSystem1
-from _stage4_common import (
+from _common import (
     build_sweep_rows,
     build_t1_cloud_model,
     calibration_bins,
@@ -25,10 +30,10 @@ from _stage4_common import (
     summarize_df_metrics,
     t2_cost_usd,
 )
-from cascade_qos.analysis.stage_figures import export_no_query_untouched_table
-from cascade_qos.config import load_config
-from cascade_qos.data.tasks import CLOUD_IAAS_SPLITS, CLOUD_IAAS_TASK_PROFILE_BY_KEY
-from cascade_qos.eval.metrics import (
+from scripts.analysis.stage_figures import export_no_query_untouched_table
+from scripts.config import load_config
+from scripts.data.tasks import CLOUD_IAAS_SPLITS, CLOUD_IAAS_TASK_PROFILE_BY_KEY
+from scripts.eval.metrics import (
     DEFAULT_LOCKED_NADIR,
     best_per_pool_oracle_utility,
     binary_expected_calibration_error,
@@ -38,14 +43,14 @@ from cascade_qos.eval.metrics import (
     weight_cosine_similarity,
     weight_mae,
 )
-from cascade_qos.mcdm.dispatch import score_pool
-from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
-from cascade_qos.tiers.cascade import CascadeController, compute_pool_perception, select_mcdm_strategy
-from cascade_qos.tiers.tier0_index import ExactHashIndex, SemanticIndex, SentenceTransformerEmbedder
-from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
-from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
-from cascade_qos.tiers.tier2_cache import Tier2LLMCache
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+from scripts.mcdm.dispatch import score_pool
+from scripts.tiers.backends import MockBackend, build_backend_from_config
+from scripts.tiers.cascade import CascadeController, compute_pool_perception, select_mcdm_strategy
+from scripts.tiers.tier0_index import ExactHashIndex, SemanticIndex, SentenceTransformerEmbedder
+from scripts.tiers.tier1_cache import Tier1DecisionCache, schema_hash
+from scripts.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
+from scripts.tiers.tier2_cache import Tier2LLMCache
+from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
 METHODS_ORDER: Tuple[str, ...] = (
     "agent_full_t2",
@@ -65,41 +70,55 @@ def main() -> int:
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--n-pools", type=int, default=None)
-    parser.add_argument("--n-stream-seeds", type=int, default=5)
+    parser.add_argument("--n-stream-seeds", type=int, default=None)
     parser.add_argument("--runs-dir", type=str, default=None)
-    parser.add_argument("--tables-dir", type=str, default="results/tables")
-    parser.add_argument("--locked-params", default="results/runs/stage4_locked_params.json")
-    parser.add_argument("--t1-cache", default="results/cache/tier1_decision_cache.jsonl")
-    parser.add_argument("--t2-cache", default="results/cache/tier2_llm_cache.jsonl")
-    parser.add_argument("--local-margin-threshold", type=float, default=0.12)
+    parser.add_argument("--tables-dir", type=str, default=None)
+    parser.add_argument("--locked-params", default=None)
+    parser.add_argument("--t1-cache", default=None)
+    parser.add_argument("--t2-cache", default=None)
+    parser.add_argument("--local-margin-threshold", type=float, default=None)
     parser.add_argument("--small-model", type=str, default=None)
     parser.add_argument("--tier2-models", type=str, default=None, help="Comma-separated Tier 2 LLM models to sweep.")
     parser.add_argument("--embedder-models", type=str, default=None, help="Comma-separated Tier 0 embedders to sweep.")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    locked = json.loads(Path(args.locked_params).read_text(encoding="utf-8"))
+    locked_path = Path(args.locked_params or cfg.paths.locked_params_path)
+    t1_cache_path = args.t1_cache or cfg.paths.t1_cache_path
+    t2_cache_path = args.t2_cache or cfg.paths.t2_cache_path
+    local_margin_thr = (
+        args.local_margin_threshold
+        if args.local_margin_threshold is not None
+        else cfg.calibration.local_margin_threshold
+    )
+
+    locked = json.loads(locked_path.read_text(encoding="utf-8"))
     tau_t0 = float(locked["tau_t0_star"])
     tau_t1 = float(locked["tau_t1_star"])
     tau_write = float(locked.get("tau_write_star", cfg.cascade.write_back_confidence_threshold))
-    tau_margin = float(locked.get("tau_margin_star", args.local_margin_threshold))
+    tau_margin = float(locked.get("tau_margin_star", local_margin_thr))
     tau_cost_matched = float(locked.get("tau_t1_cost_matched", max(0.35, tau_t1 - 0.10)))
-    allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
+    allow_t2_wb = bool(cfg.cascade.allow_tier2_write_back)
 
     tier2_models = parse_csv_arg(args.tier2_models, cfg.llm.model)
     embedder_models = parse_csv_arg(args.embedder_models, cfg.cascade.embedder_model)
 
     base_seed = cfg.cloud_iaas.seed
     pool_size = cfg.cloud_iaas.pool_size
-    n_pools = args.n_pools if args.n_pools is not None else (2 if args.dry_run else 20)
-    n_stream_seeds = max(1, int(args.n_stream_seeds))
+    n_pools = args.n_pools if args.n_pools is not None else (
+        cfg.eval.dry_run_n_pools if args.dry_run else cfg.eval.test_n_pools
+    )
+    n_stream_seeds = max(
+        1,
+        int(args.n_stream_seeds if args.n_stream_seeds is not None else cfg.eval.n_stream_seeds),
+    )
 
     _, test_pools = load_validated_cloud_iaas_pools(
         cfg.paths.data_dir,
         pool_size=pool_size,
         base_seed=base_seed,
         n_pools=n_pools,
-        seed_offset=10,
+        seed_offset=cfg.eval.test_seed_offset,
         caller_name="Stage 4 test",
     )
 
@@ -109,7 +128,7 @@ def main() -> int:
     s_hash = schema_hash(archetypes, attrs)
     seen_archetypes = {k: v for k, v in archetypes.items() if k in CLOUD_IAAS_TASK_PROFILE_BY_KEY}
 
-    for strat in ("weighted_sum", "topsis", "skyline_then_topsis"):
+    for strat in cfg.agent.tool_menu:
         score_pool(test_pools[0], {c: 1.0 / len(attrs) for c in attrs}, strat)
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -127,8 +146,8 @@ def main() -> int:
         else:
             tasks_list = all_test_tasks
             t1_cloud = build_t1_cloud_model(cfg, archetypes)
-            t1_cache = Tier1DecisionCache(args.t1_cache)
-            t2_cache = Tier2LLMCache(args.t2_cache)
+            t1_cache = Tier1DecisionCache(t1_cache_path)
+            t2_cache = Tier2LLMCache(t2_cache_path)
 
         base_queries: List[Tuple[str, str, Any]] = []
         for task in tasks_list:
@@ -238,10 +257,10 @@ def main() -> int:
 
         runs_dir = Path(args.runs_dir) if args.runs_dir else Path(cfg.paths.runs_dir)
         runs_dir.mkdir(parents=True, exist_ok=True)
-        out_path = runs_dir / "stage4_cloud_iaas_test.csv"
+        out_path = runs_dir / "cloud_iaas_test.csv"
         df.to_csv(out_path, index=False)
 
-        sweep_out = runs_dir / "stage4_model_sweep.csv"
+        sweep_out = runs_dir / "model_sweep.csv"
         pd.DataFrame(sweep_rows).to_csv(sweep_out, index=False)
 
         (
@@ -305,7 +324,7 @@ def main() -> int:
             "fallback_summary": fb_summary,
             "model_sweep": sweep_rows,
         }
-        summary_out = runs_dir / "stage4_summary.json"
+        summary_out = runs_dir / "summary.json"
         summary_out.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
 
         # Export No Query Left Untouched table (strictly separating ID Cold/Warm from OOD Hard)
@@ -315,7 +334,12 @@ def main() -> int:
             "Stable (Warm)": df[(df["pass_kind"] == "warm") & (~is_ood_mask)],
             "OOD Hard": df[is_ood_mask],
         }
-        t_out_dir = runs_dir if args.dry_run else Path(args.tables_dir)
+        if args.tables_dir:
+            t_out_dir = Path(args.tables_dir)
+        elif args.dry_run and args.runs_dir:
+            t_out_dir = runs_dir.parent / "tables"
+        else:
+            t_out_dir = Path(cfg.paths.tables_dir)
         export_no_query_untouched_table(regimes, t_out_dir)
 
         iso_x = np.asarray(locked.get("iso_x_thresholds", []), dtype=float)
@@ -344,7 +368,7 @@ def main() -> int:
                     top_cal = sc_cal.sort_values(ascending=False).index[0]
                     reg_cal = max(0.0, float(oracle_u_cal - ref_s_cal.loc[top_cal]))
                     test_confs.append(float(p1_cal.confidence))
-                    test_errs.append(1.0 if reg_cal > 1e-9 else 0.0)
+                    test_errs.append(1.0 if reg_cal > cfg.eval.top1_hit_regret_tol else 0.0)
             confs_arr = np.asarray(test_confs, dtype=float)
             errs_arr = np.asarray(test_errs, dtype=float)
             p_err_pre = np.clip(1.0 - confs_arr, 0.0, 1.0)
@@ -358,7 +382,7 @@ def main() -> int:
                 "pre_bins": calibration_bins(1.0 - p_err_pre, 1.0 - errs_arr),
                 "post_bins": calibration_bins(1.0 - p_err_post, 1.0 - errs_arr),
             }
-            (runs_dir / "stage4_heldout_calibration.json").write_text(json.dumps(heldout_cal, indent=2), encoding="utf-8")
+            (runs_dir / "heldout_calibration.json").write_text(json.dumps(heldout_cal, indent=2), encoding="utf-8")
 
         # Paraphrase ablation CSV (kept for stage_figures compatibility)
         para_rows: List[Dict[str, Any]] = []
@@ -453,7 +477,7 @@ def main() -> int:
                             "prompt_tokens": int(dec_p.prompt_tokens),
                             "completion_tokens": int(dec_p.completion_tokens),
                             "regret": reg_p,
-                            "top1_hit": int(reg_p <= 1e-9),
+                            "top1_hit": int(reg_p <= cfg.eval.top1_hit_regret_tol),
                             "ndcg@5": ndcg_at_k(pool.df, dec_p.ranking, task.weights, attrs, k=5),
                             "w_cos_sim": weight_cosine_similarity(dec_p.weights, task.weights, attrs),
                             "w_mae": float(np.mean(list(weight_mae(dec_p.weights, task.weights, attrs).values()))),
@@ -461,14 +485,14 @@ def main() -> int:
                             "t1_cost_usd": ct1,
                             "t2_cost_usd": ct2,
                             "total_cost_usd": ct1 + ct2,
-                            "write_back_poison": int(dec_p.tier == "index" and reg_p > 0.01),
+                            "write_back_poison": int(dec_p.tier == "index" and reg_p > cfg.eval.write_back_poison_regret_threshold),
                             "fallback_triggered": int(dec_p.fallback_triggered),
                             "valid_weights": bool(is_valid_simplex(dec_p.weights, attrs)),
                             "is_synthetic_data": False,
                         }
                     )
         para_df = pd.DataFrame(para_rows)
-        para_out = runs_dir / "stage4_cloud_iaas_paraphrase_ablation.csv"
+        para_out = runs_dir / "paraphrase_ablation.csv"
         para_df.to_csv(para_out, index=False)
         print(f"\nSaved: {out_path}, {sweep_out}, {summary_out}, {para_out}")
     return 0

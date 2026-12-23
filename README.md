@@ -10,7 +10,7 @@
 
 Standard semantic caches and end-to-end LLM rerankers couple user intent to specific service identifiers or raw candidate tables, causing unbounded regret under QoS drift and high token/latency overhead. `cascade-qos` routes queries through a local embedding cache (Tier 0), a fast archetype classifier (Tier 1), and a constrained convex-blending reasoner (Tier 2) gated by Conformal Risk Control (CRC), while executing deterministic MCDM (`weighted_sum`, `topsis`, `skyline_then_topsis`) outside the LLM over live pools.
 
-## Repository Structure
+## Repository structure
 
 Following the Cookiecutter Data Science (CCDS) and Python ML research layout:
 
@@ -53,38 +53,38 @@ Following the Cookiecutter Data Science (CCDS) and Python ML research layout:
 │   └── figures/                # Generated 300 DPI PNG/PDF paper figures
 ```
 
-## Getting Started
+## Getting started
 
-1. **Prerequisites:** Python `>= 3.13` (see [pyproject.toml](pyproject.toml)).
-2. **Install dependencies:**
+1. Prerequisites: Python `>= 3.13` (see [pyproject.toml](pyproject.toml)).
+2. Install dependencies:
    ```bash
    uv sync
    # or: pip install -e .
    ```
-3. **Configure API keys:**
+3. Configure API keys:
    ```bash
    cp .env.example .env
    ```
    Fill in `GEMINI_API_KEY`, `GROQ_API_KEY`, or other provider keys needed for Tier 1/Tier 2 LLM calls. Local Tier 0 embeddings (`all-MiniLM-L6-v2`), unit tests, and `--dry-run` checks require no API keys.
-4. **Prepare datasets:**
+4. Prepare datasets:
    ```bash
    uv run python scripts/00_prepare_data.py
    ```
    See [data/README.md](data/README.md) for dataset layout details.
-5. **Run the test suite:**
+5. Run the test suite:
    ```bash
    uv run pytest -q
    ```
 
-## Reproducing Experiments & Commands
+## Reproducing experiments and commands
 
 All runner scripts in `scripts/` accept `--config path/to/config.yaml` (default: [config.yaml](config.yaml)) and support `--dry-run` for offline verification.
 
 | Command | Purpose |
 |---------|---------|
 | `uv run pytest -q` | Run full unit, integration, and `--dry-run` smoke suite (`tests/`, 54 tests) |
-| `uv run python scripts/run_smoke.py` | **One-click smoke check:** preflight (`00 --verify-only`, `pytest`) + isolated `--dry-run` Stage 4 pipeline in `results/smoke/` |
-| `uv run python scripts/run_all.py` | **One-click full pipeline:** preflight (`config`, `.env`, `pytest`) + `00`–`08` + `stage_figures` in order |
+| `uv run python scripts/run_smoke.py` | One-click smoke check: preflight (`00 --verify-only`, `pytest`) and isolated `--dry-run` Stage 4 pipeline in `results/smoke/` |
+| `uv run python scripts/run_all.py` | One-click full pipeline: preflight (`config`, `.env`, `pytest`) followed by `00` through `08` and `stage_figures` in order |
 | `uv run python scripts/00_prepare_data.py` | Download and normalize Cloud IaaS, WS-DREAM 2, and QWS datasets |
 | `uv run python scripts/01_local_baselines.py` | Evaluate local embedding and MCDM gate baselines (Stage 1) |
 | `uv run python scripts/02_tier1_classifier.py` | Evaluate standalone Tier 1 `gemini-decision-1` (Stage 2) |
@@ -96,15 +96,15 @@ All runner scripts in `scripts/` accept `--config path/to/config.yaml` (default:
 | `uv run python scripts/08_eval_stability.py` | Run repeated-prompt stability evaluation |
 | `uv run cascade-qos-figures` | Regenerate Stage 1-4 figures (`fig1`-`fig8`) and LaTeX tables (`table1`-`table6`) from `results/runs/` |
 
-## Stage 4 Calibration & Research Design
+## Stage 4 calibration and research design
 
-- **Family-disjoint 3-way split (`CLOUD_IAAS_SPLITS`):** `25` Train / `50` Calibration / `50` Held-Out Test unique intent families (`375` total strings, including `20` LP-verified OOD Hard tasks strictly in Test).
-- **Raw-score 1D CRC ($\alpha = 0.05$):** Computes pool-averaged binary risk ($\mathbb{I}[\text{regret} > 0.01]$) per unique Calibration family to bind `tau_write_crc_alpha_005`; `tau_t1_star` ($\tau_{\text{esc}}$) and `tau_t1_cost_matched` are tuned strictly on `Train` via 5-fold CV.
-- **ADR-003 (`allow_tier2_write_back = false`):** Tier 0 acts strictly as Tier 1 deduplication and latency reduction (zero-poisoning guarantee).
+- Family-disjoint 3-way split (`CLOUD_IAAS_SPLITS`): `25` Train, `50` Calibration, and `50` Held-Out Test unique intent families (`375` total strings, including `20` LP-verified OOD Hard tasks strictly in Test).
+- Raw-score 1D CRC ($\alpha = 0.05$): Computes pool-averaged binary risk ($\mathbb{I}[\text{regret} > 0.01]$) per unique Calibration family to bind `tau_write_crc_alpha_005`; `tau_t1_star` ($\tau_{\text{esc}}$) and `tau_t1_cost_matched` are tuned strictly on `Train` via 5-fold CV.
+- ADR-003 (`allow_tier2_write_back = false`): Tier 0 acts as Tier 1 deduplication and latency reduction (zero-poisoning guarantee).
 
 All held-out datasets and exported run logs enforce `is_synthetic_data=False`.
 
-## Documentation & Architecture
+## Documentation and architecture
 
-- [ARCHITECTURE.md](ARCHITECTURE.md): Request flow, module boundaries, verification protocol, and `ADR-001`–`ADR-004`.
-- [data/README.md](data/README.md) & [results/README.md](results/README.md): Data pipeline stages and output artifact conventions.
+- [ARCHITECTURE.md](ARCHITECTURE.md): Request flow, module boundaries, verification protocol, and `ADR-001` through `ADR-004`.
+- [data/README.md](data/README.md) and [results/README.md](results/README.md): Data pipeline stages and output artifact conventions.

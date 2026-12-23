@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -12,27 +13,30 @@ from typing import Any, Dict, List, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
 from _dry_run import DryRunEmbedder, DryRunSystem1
-from _stage4_common import build_t1_cloud_model, decision_cost_per_1k, load_validated_cloud_iaas_pools
-from cascade_qos.config import load_config
-from cascade_qos.data.cloud_iaas import sample_cloud_iaas_pool
-from cascade_qos.data.preprocessing import impute_missing, inject_missingness, sample_candidate_pool
-from cascade_qos.data.tasks import CLOUD_IAAS_TASK_PROFILE_BY_KEY, CLOUD_IAAS_TASKS
-from cascade_qos.eval.metrics import compute_regret_vector, regret
-from cascade_qos.eval.stress import inject_correlated_missingness
-from cascade_qos.mcdm.dispatch import score_pool
-from cascade_qos.tiers.cascade import CascadeController
-from cascade_qos.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
-from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
-from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
-from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
-from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
-from cascade_qos.tiers.tier2_cache import Tier2LLMCache
+from _common import build_t1_cloud_model, decision_cost_per_1k, load_validated_cloud_iaas_pools
+from scripts.config import load_config
+from scripts.data.cloud_iaas import sample_cloud_iaas_pool
+from scripts.data.preprocessing import impute_missing, inject_missingness, sample_candidate_pool
+from scripts.data.tasks import CLOUD_IAAS_TASK_PROFILE_BY_KEY, CLOUD_IAAS_TASKS
+from scripts.eval.metrics import compute_regret_vector, regret
+from scripts.eval.stress import inject_correlated_missingness
+from scripts.mcdm.dispatch import score_pool
+from scripts.tiers.cascade import CascadeController
+from scripts.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
+from scripts.tiers.tier1_cache import Tier1DecisionCache, schema_hash
+from scripts.tiers.backends import MockBackend, build_backend_from_config
+from scripts.tiers.reasoners import AgentController, DirectWeightReasoner
+from scripts.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
+from scripts.tiers.tier2_cache import Tier2LLMCache
 import importlib
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
+from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
 CLOUD_IAAS_PARAPHRASES = importlib.import_module("03_ungated_cache").CLOUD_IAAS_PARAPHRASES
 
-SCALABILITY_POOL_SIZES: Tuple[int, ...] = (25, 100, 500, 2507)
 DEFAULT_SLA_LATENCY_MS: float = 200.0
 
 
@@ -52,7 +56,7 @@ def run_stage4_scalability(
     t2_cache: Tier2LLMCache,
     s_hash: str,
     cfg: Any,
-    pool_sizes: Sequence[int] = SCALABILITY_POOL_SIZES,
+    pool_sizes: Sequence[int] = (25, 100, 500, 2507),
     n_repeats: int = 3,
     seed: int = 2000,
 ) -> pd.DataFrame:
@@ -301,12 +305,16 @@ def main() -> int:
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--runs-dir", type=str, default=None)
-    parser.add_argument("--locked-params", default="results/runs/stage4_locked_params.json")
-    parser.add_argument("--t1-cache", default="results/cache/tier1_decision_cache.jsonl")
-    parser.add_argument("--t2-cache", default="results/cache/tier2_llm_cache.jsonl")
+    parser.add_argument("--locked-params", default=None)
+    parser.add_argument("--t1-cache", default=None)
+    parser.add_argument("--t2-cache", default=None)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    locked_path = Path(args.locked_params or cfg.paths.locked_params_path)
+    t1_cache_path = args.t1_cache or cfg.paths.t1_cache_path
+    t2_cache_path = args.t2_cache or cfg.paths.t2_cache_path
+
     norm_df, _ = load_validated_cloud_iaas_pools(
         cfg.paths.data_dir,
         pool_size=cfg.cloud_iaas.pool_size,
@@ -315,8 +323,8 @@ def main() -> int:
         caller_name="Stage 4 stress tests",
     )
 
-    tau_t0, tau_t1 = _load_locked_thresholds(Path(args.locked_params), cfg)
-    allow_t2_wb = False  # ADR-003: never write Tier 2 decisions back to Tier 0 in Stage 4
+    tau_t0, tau_t1 = _load_locked_thresholds(locked_path, cfg)
+    allow_t2_wb = bool(cfg.cascade.allow_tier2_write_back)
 
     attrs = CLOUD_IAAS_ATTRIBUTE_COLUMNS
     archetypes = cfg.cloud_iaas.cloud_iaas_archetypes or DEFAULT_CLOUD_IAAS_ARCHETYPES
@@ -346,9 +354,9 @@ def main() -> int:
             embedder = SentenceTransformerEmbedder(cfg.cascade.embedder_model)
             embedder.warmup()
             t1_model = build_t1_cloud_model(cfg, archetypes)
-            t1_cache = Tier1DecisionCache(args.t1_cache)
+            t1_cache = Tier1DecisionCache(t1_cache_path)
             t2_backend = build_backend_from_config(cfg.llm, rate_limit=cfg.rate_limit)
-            t2_cache = Tier2LLMCache(args.t2_cache)
+            t2_cache = Tier2LLMCache(t2_cache_path)
             tasks = CLOUD_IAAS_TASKS[:4]
             mem_path = cfg.cloud_iaas.cloud_iaas_memory_path
 
@@ -374,11 +382,11 @@ def main() -> int:
         )
         sc_df = run_stage4_scalability(
             norm_df, attrs, ctrl_scale, tasks, t1_cache, t2_cache, s_hash, cfg,
-            pool_sizes=SCALABILITY_POOL_SIZES,
-            n_repeats=1 if args.dry_run else cfg.scalability.n_repeats,
+            pool_sizes=cfg.scalability.pool_sizes,
+            n_repeats=cfg.scalability.dry_run_n_repeats if args.dry_run else cfg.scalability.n_repeats,
             seed=cfg.scalability.seed,
         )
-        sc_df.to_csv(runs_dir / "stage4_scalability.csv", index=False)
+        sc_df.to_csv(runs_dir / "scalability.csv", index=False)
 
         idx_miss = SemanticIndex(tmp_dir / "miss_idx.db", embedder)
         ctrl_miss = CascadeController(
@@ -393,11 +401,11 @@ def main() -> int:
         )
         miss_df = run_stage4_missingness(
             norm_df, attrs, ctrl_miss, tasks, t1_cache, t2_cache, s_hash, cfg,
-            n_pools=2 if args.dry_run else cfg.missingness.n_pools,
+            n_pools=cfg.missingness.dry_run_n_pools if args.dry_run else cfg.missingness.n_pools,
             pool_size=cfg.cloud_iaas.pool_size,
             seed=cfg.missingness.seed,
         )
-        miss_df.to_csv(runs_dir / "stage4_missingness.csv", index=False)
+        miss_df.to_csv(runs_dir / "missingness.csv", index=False)
 
         idx_stream = SemanticIndex(tmp_dir / "stream_idx.db", embedder)
         ctrl_stream = CascadeController(
@@ -412,12 +420,12 @@ def main() -> int:
         )
         onl_df = run_stage4_online_stream(
             norm_df, attrs, ctrl_stream, idx_stream, tasks, t1_cache, t2_cache, s_hash, cfg,
-            n_requests=18 if args.dry_run else cfg.online_stream.n_requests,
+            n_requests=cfg.online_stream.dry_run_n_requests if args.dry_run else cfg.online_stream.n_requests,
             rolling_window=cfg.online_stream.rolling_window,
             pool_size=cfg.cloud_iaas.pool_size,
             seed=cfg.online_stream.seed,
         )
-        onl_df.to_csv(runs_dir / "stage4_online_stream.csv", index=False)
+        onl_df.to_csv(runs_dir / "online_stream.csv", index=False)
 
     print(f"Saved Stage 4 stress CSVs to {runs_dir}")
     return 0

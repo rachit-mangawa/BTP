@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -13,15 +14,19 @@ import numpy as np
 import pandas as pd
 from tabulate import tabulate
 
-from cascade_qos.config import load_config
-from cascade_qos.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
-from cascade_qos.data.tasks import CLOUD_IAAS_TASK_PROFILE_BY_KEY, CLOUD_IAAS_TASKS
-from cascade_qos.eval.metrics import stability
-from cascade_qos.eval.stress import run_stability_protocol
-from cascade_qos.tiers.backends import MockBackend, build_backend_from_config
-from cascade_qos.tiers.reasoners import AgentController, DirectWeightReasoner
-from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from scripts.config import load_config
+from scripts.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
+from scripts.data.tasks import CLOUD_IAAS_TASK_PROFILE_BY_KEY, CLOUD_IAAS_TASKS
+from scripts.eval.metrics import stability
+from scripts.eval.stress import run_stability_protocol
+from scripts.tiers.backends import MockBackend, build_backend_from_config
+from scripts.tiers.reasoners import AgentController, DirectWeightReasoner
+from scripts.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
+from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
 
 def _mean_pairwise_l1(weights_list: List[Dict[str, float]], attrs: List[str]) -> float:
@@ -47,20 +52,30 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Stage 4 Cloud IaaS Tier 2 Stability Check.")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--n-repeats", type=int, default=3)
-    parser.add_argument("--temperatures", type=str, default="0.0,0.7")
+    parser.add_argument("--n-repeats", type=int, default=None)
+    parser.add_argument("--temperatures", type=str, default=None)
     parser.add_argument("--runs-dir", type=str, default=None)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    temps = [float(t.strip()) for t in args.temperatures.split(",") if t.strip()]
-    n_repeats = 2 if args.dry_run else args.n_repeats
+    temps = (
+        [float(t.strip()) for t in args.temperatures.split(",") if t.strip()]
+        if args.temperatures is not None
+        else [float(t) for t in cfg.stability.stability_temperatures]
+    )
+    n_repeats = args.n_repeats if args.n_repeats is not None else (
+        cfg.stability.dry_run_repeats if args.dry_run else cfg.stability.stability_repeats
+    )
 
     norm_df, is_synth = load_cloud_iaas_normalized(cfg.paths.data_dir)
     if is_synth:
         raise RuntimeError("Refusing to run Stage 4 stability on synthetic data")
 
-    pool = sample_cloud_iaas_pool(norm_df, n=cfg.cloud_iaas.pool_size, seed=cfg.cloud_iaas.seed + 10)
+    pool = sample_cloud_iaas_pool(
+        norm_df,
+        n=cfg.cloud_iaas.pool_size,
+        seed=cfg.cloud_iaas.seed + cfg.eval.test_seed_offset,
+    )
     attrs = CLOUD_IAAS_ATTRIBUTE_COLUMNS
     archetypes = cfg.cloud_iaas.cloud_iaas_archetypes or DEFAULT_CLOUD_IAAS_ARCHETYPES
     seen_archetypes = {k: v for k, v in archetypes.items() if k in CLOUD_IAAS_TASK_PROFILE_BY_KEY}
@@ -111,7 +126,7 @@ def main() -> int:
 
     runs_dir = Path(args.runs_dir) if args.runs_dir else Path(cfg.paths.runs_dir)
     runs_dir.mkdir(parents=True, exist_ok=True)
-    out_path = runs_dir / "stage4_cloud_iaas_stability.csv"
+    out_path = runs_dir / "cloud_iaas_stability.csv"
     df = pd.DataFrame(rows)
     df.to_csv(out_path, index=False)
 

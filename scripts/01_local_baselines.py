@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List
@@ -11,19 +12,24 @@ import pandas as pd
 from scipy.stats import kendalltau
 from tabulate import tabulate
 
-from cascade_qos.config import load_config
-from cascade_qos.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
-from cascade_qos.data.tasks import (
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from _dry_run import DryRunEmbedder
+from scripts.config import load_config
+from scripts.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
+from scripts.data.tasks import (
     CLOUD_IAAS_GLOBAL_FIXED_WEIGHTS,
     CLOUD_IAAS_TASKS,
     get_cloud_iaas_lookup_weights,
 )
-from cascade_qos.eval.metrics import ndcg_at_k, regret, weight_cosine_similarity, weight_mae
-from cascade_qos.mcdm.dispatch import score_pool
-from cascade_qos.tiers.tier0_index import SentenceTransformerEmbedder
-from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES, LocalEmbeddingTier1
-from cascade_qos.tiers.memory import summarize_pool
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
+from scripts.eval.metrics import ndcg_at_k, regret, weight_cosine_similarity, weight_mae
+from scripts.mcdm.dispatch import score_pool
+from scripts.tiers.tier0_index import SentenceTransformerEmbedder
+from scripts.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES, LocalEmbeddingTier1
+from scripts.tiers.memory import summarize_pool
+from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
 
 
 def _kendall_tau_top_k(scores_a: pd.Series, scores_b: pd.Series, k: int = 10) -> float:
@@ -37,13 +43,17 @@ def _kendall_tau_top_k(scores_a: pd.Series, scores_b: pd.Series, k: int = 10) ->
 def main() -> int:
     parser = argparse.ArgumentParser(description="Stage 1 zero-API baselines and MCDM gate on cloud_iaas.")
     parser.add_argument("--config", default="config.yaml")
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--n-pools", type=int, default=None)
     parser.add_argument("--pool-size", type=int, default=None)
-    parser.add_argument("--temperature", type=float, default=0.1)
+    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--runs-dir", type=str, default=None)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    n_pools = args.n_pools if args.n_pools is not None else cfg.cloud_iaas.n_pools
+    if args.temperature is None:
+        args.temperature = cfg.cloud_iaas.baselines_temperature
+    n_pools = args.n_pools if args.n_pools is not None else (2 if args.dry_run else cfg.cloud_iaas.n_pools)
     pool_size = args.pool_size if args.pool_size is not None else cfg.cloud_iaas.pool_size
     base_seed = cfg.cloud_iaas.seed
 
@@ -55,7 +65,7 @@ def main() -> int:
         sample_cloud_iaas_pool(norm_df, n=pool_size, seed=base_seed + i) for i in range(n_pools)
     ]
 
-    embedder = SentenceTransformerEmbedder(cfg.cascade.embedder_model)
+    embedder = DryRunEmbedder() if args.dry_run else SentenceTransformerEmbedder(cfg.cascade.embedder_model)
     archetypes = cfg.cloud_iaas.cloud_iaas_archetypes or DEFAULT_CLOUD_IAAS_ARCHETYPES
     embed_nearest = LocalEmbeddingTier1(embedder=embedder, archetypes=archetypes, mode="nearest")
     embed_softmax = LocalEmbeddingTier1(
@@ -106,7 +116,7 @@ def main() -> int:
                         "pool_seed": pool_seed,
                         "method": method,
                         "regret": reg,
-                        "top1_hit": int(reg <= 1e-9),
+                        "top1_hit": int(reg <= cfg.eval.top1_hit_regret_tol),
                         "ndcg_at_5": ndcg5,
                         "weight_cosine_sim": cos_sim,
                         "weight_mae": mae,
@@ -116,7 +126,7 @@ def main() -> int:
                     }
                 )
 
-    runs_dir = Path(cfg.paths.runs_dir)
+    runs_dir = Path(args.runs_dir) if args.runs_dir else Path(cfg.paths.runs_dir)
     runs_dir.mkdir(parents=True, exist_ok=True)
     b_df = pd.DataFrame(baseline_rows)
     b_out = runs_dir / "stage1_cloud_iaas_baselines.csv"
@@ -160,7 +170,7 @@ def main() -> int:
             perc = pool_stats[pool_idx]
             ws_scores = score_pool(pool, task.weights, "weighted_sum")
             ws_top1 = ws_scores.sort_values(ascending=False).index[0]
-            for strat in ("weighted_sum", "topsis", "skyline_then_topsis"):
+            for strat in cfg.agent.tool_menu:
                 t0 = time.perf_counter()
                 scores = score_pool(pool, task.weights, strat)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -216,8 +226,9 @@ def main() -> int:
     print(f"\nSaved: {b_out} and {g_out}")
 
     ablation_rows: List[Dict[str, Any]] = []
-    for emb_model in (cfg.cascade.embedder_model, "BAAI/bge-small-en-v1.5"):
-        emb = embedder if emb_model == cfg.cascade.embedder_model else SentenceTransformerEmbedder(emb_model)
+    emb_models = ["dry_run_embedder"] if args.dry_run else list(cfg.cascade.ablation_embedder_models)
+    for emb_model in emb_models:
+        emb = embedder if args.dry_run or emb_model == cfg.cascade.embedder_model else SentenceTransformerEmbedder(emb_model)
         emb.warmup()
         t_nearest = LocalEmbeddingTier1(embedder=emb, archetypes=archetypes, mode="nearest")
         t_softmax = LocalEmbeddingTier1(embedder=emb, archetypes=archetypes, mode="softmax_mix", temperature=args.temperature)
@@ -240,7 +251,7 @@ def main() -> int:
                             "pool_seed": pool_seed,
                             "method": method_name,
                             "regret": reg,
-                            "top1_hit": int(reg <= 1e-9),
+                            "top1_hit": int(reg <= cfg.eval.top1_hit_regret_tol),
                             "ndcg_at_5": ndcg_at_k(pool.df, scores, task.weights, attrs, k=5),
                             "weight_cosine_sim": weight_cosine_similarity(prop.weights, task.weights, attrs),
                             "weight_mae": float(np.mean(list(weight_mae(prop.weights, task.weights, attrs).values()))),

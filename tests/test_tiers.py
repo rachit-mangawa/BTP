@@ -5,18 +5,18 @@ import json
 import numpy as np
 import pytest
 
-from cascade_qos.tiers.tier0_index import SemanticIndex
-from cascade_qos.tiers.tier1_laya import LayaDecisionModel
-from cascade_qos.tiers.backends import MockBackend
-from cascade_qos.tiers.memory import MemoryStore, format_digest, make_record
-from cascade_qos.tiers.reasoners import (
+from scripts.tiers.tier0_index import SemanticIndex
+from scripts.tiers.tier1_laya import LayaDecisionModel
+from scripts.tiers.backends import MockBackend
+from scripts.tiers.memory import MemoryStore, format_digest, make_record
+from scripts.tiers.reasoners import (
     AgentController,
     DirectWeightReasoner,
     LLMOutputParseError,
     parse_llm_json,
 )
-from cascade_qos.tiers.validation import default_degenerate_threshold, validate_agent_output
-from cascade_qos.types import QWS_ATTRIBUTE_COLUMNS, CandidatePool, System1Proposal
+from scripts.tiers.validation import default_degenerate_threshold, validate_agent_output
+from scripts.types import QWS_ATTRIBUTE_COLUMNS, CandidatePool, System1Proposal
 
 
 class _FakeEmbedder:
@@ -74,7 +74,7 @@ def test_semantic_index_threshold_and_shape_safety(tmp_path):
 
 
 def test_exact_hash_index_normalization():
-    from cascade_qos.tiers.tier0_index import ExactHashIndex
+    from scripts.tiers.tier0_index import ExactHashIndex
 
     idx = ExactHashIndex()
     w = {"vcpu": 0.5, "memory_gb": 0.5}
@@ -161,8 +161,8 @@ def test_laya_model_confidence_and_predict():
 
 def test_gemini_decision_model_payload_normalization_and_retry(monkeypatch):
     from types import SimpleNamespace
-    from cascade_qos.tiers.rate_limit import RateLimiter
-    from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
+    from scripts.tiers.rate_limit import RateLimiter
+    from scripts.tiers.tier1_gemini_decision import GeminiDecisionModel
 
     captured = {}
 
@@ -187,7 +187,7 @@ def test_gemini_decision_model_payload_normalization_and_retry(monkeypatch):
             return SimpleNamespace(answers=answers)
 
     fake_client = SimpleNamespace(decisions=_FakeDecisions())
-    monkeypatch.setattr("cascade_qos.tiers.rate_limit.time.sleep", lambda s: None)
+    monkeypatch.setattr("scripts.tiers.rate_limit.time.sleep", lambda s: None)
 
     m_mean = GeminiDecisionModel(
         model_id="gemini-decision-1",
@@ -224,7 +224,7 @@ def test_gemini_decision_model_payload_normalization_and_retry(monkeypatch):
 
 def test_gemini_decision_choice_mode_mixture_and_validation():
     from types import SimpleNamespace
-    from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
+    from scripts.tiers.tier1_gemini_decision import GeminiDecisionModel
 
     captured = {}
 
@@ -253,10 +253,10 @@ def test_gemini_decision_choice_mode_mixture_and_validation():
 
 
 def test_local_embedding_tier1():
-    from cascade_qos.config import load_config
-    from cascade_qos.tiers.tier1_gemini_decision import build_system1_from_config
-    from cascade_qos.tiers.tier1_local_embed import LocalEmbeddingTier1
-    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
+    from scripts.config import load_config
+    from scripts.tiers.tier1_gemini_decision import build_system1_from_config
+    from scripts.tiers.tier1_local_embed import LocalEmbeddingTier1
+    from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS
 
     class _MockEmbedder:
         def warmup(self) -> None:
@@ -309,9 +309,10 @@ def test_parse_llm_json_and_memory_store(tmp_path):
 
 
 def test_build_backend_from_config_providers_and_toml(monkeypatch, tmp_path):
-    from cascade_qos.config import LLMConfig, load_config, load_dotenv
-    from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel, build_system1_from_config
-    from cascade_qos.tiers.backends import OllamaBackend, OpenAIBackend, build_backend_from_config
+    from scripts.config import LLMConfig, load_config, load_dotenv
+    from scripts.tiers.tier1_gemini_decision import GeminiDecisionModel, OpenAIDecisionModel, build_system1_from_config
+    from scripts.tiers.tier1_laya import LayaDecisionModel
+    from scripts.tiers.backends import OllamaBackend, OpenAIBackend, build_backend_from_config
 
     monkeypatch.setenv("NVIDIA_API_KEY", "nv-test")
     monkeypatch.setenv("GEMINI_API_KEY", "gem-test")
@@ -345,18 +346,18 @@ def test_build_backend_from_config_providers_and_toml(monkeypatch, tmp_path):
     assert os.environ["TEST_LOAD_KEY"] == "abc123"
 
     cfg = load_config("config.yaml")
-    assert cfg.cascade.tier1_backend in {"gemini_decision", "laya"}
+    assert cfg.cascade.tier1_backend in {"gemini_decision", "laya", "openai_compat", "nvidia_nim", "groq", "openai", "ollama"}
     assert cfg.llm.provider in {"nvidia_nim", "groq", "gemini", "openai", "anthropic", "ollama"}
     assert cfg.rate_limit.tier1_min_interval_s > 0
-    assert cfg.rate_limit.tier2_min_interval_s > 0
-    assert isinstance(build_system1_from_config(cfg), GeminiDecisionModel)
+    assert cfg.rate_limit.tier2_min_interval_s >= 0
+    assert isinstance(build_system1_from_config(cfg), (GeminiDecisionModel, OpenAIDecisionModel, LayaDecisionModel))
     assert isinstance(build_system1_from_config(cfg, tier1_backend="laya"), LayaDecisionModel)
 
 
 def test_direct_weight_reasoner_cloud_iaas_anchors_and_strict_json(tmp_path):
     import pandas as pd
-    from cascade_qos.data.tasks import CLOUD_IAAS_TASK_PROFILE_BY_KEY, CLOUD_IAAS_TASKS
-    from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, PoolPerception
+    from scripts.data.tasks import CLOUD_IAAS_TASK_PROFILE_BY_KEY, CLOUD_IAAS_TASKS
+    from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, PoolPerception
 
     class _SpyBackend:
         def __init__(self, reply: str) -> None:
@@ -422,3 +423,22 @@ def test_semantic_index_size_and_eviction(tmp_path):
     assert idx.query("beta task", similarity_threshold=0.99) is None
     assert idx.query("gamma task", similarity_threshold=0.99) is not None
     assert idx.query("delta task", similarity_threshold=0.99) is not None
+
+
+def test_fallback_backend_rpm_quota_switching(monkeypatch):
+    from scripts.tiers import backends as be_mod
+    from scripts.tiers.backends import FallbackBackend, MockBackend
+
+    fake_now = [100.0]
+    monkeypatch.setattr(be_mod.time, "monotonic", lambda: fake_now[0])
+
+    b_nvidia = MockBackend(fixed_response="nvidia")
+    b_groq = MockBackend(fixed_response="groq")
+    fb = FallbackBackend([b_nvidia, b_groq], rpm_limits=[2, 2], window_seconds=60.0)
+
+    # First 2 requests use NVIDIA; 3rd switches immediately to Groq; after 60s NVIDIA refills
+    assert fb.complete("s", "u")[0] == "nvidia"
+    assert fb.complete("s", "u")[0] == "nvidia"
+    assert fb.complete("s", "u")[0] == "groq"
+    fake_now[0] += 60.0
+    assert fb.complete("s", "u")[0] == "nvidia"

@@ -16,7 +16,7 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
     import json
     import pandas as pd
     import pytest
-    from cascade_qos.tiers.cascade import CascadeController
+    from scripts.tiers.cascade import CascadeController
 
     assert hasattr(CascadeController, "decide_with_caches")
     if not (PROJECT_ROOT / "data" / "raw" / "cloud_iaas" / "aws.json").exists():
@@ -26,8 +26,8 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
 
     r_tune = _run_exp("04_calibrate_crc.py", "--dry-run", "--runs-dir", str(runs_dir))
     assert r_tune.returncode == 0, r_tune.stderr
-    grid_csv = runs_dir / "stage4_calibration_grid.csv"
-    locked_json = runs_dir / "stage4_locked_params.json"
+    grid_csv = runs_dir / "calibration_grid.csv"
+    locked_json = runs_dir / "locked_params.json"
     assert grid_csv.exists()
     assert locked_json.exists()
     grid_df = pd.read_csv(grid_csv)
@@ -57,12 +57,12 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
         "e1,e2",
     )
     assert r_test.returncode == 0, r_test.stderr
-    test_csv = runs_dir / "stage4_cloud_iaas_test.csv"
-    para_csv = runs_dir / "stage4_cloud_iaas_paraphrase_ablation.csv"
-    sweep_csv = runs_dir / "stage4_model_sweep.csv"
-    summary_json = runs_dir / "stage4_summary.json"
-    cal_json = runs_dir / "stage4_heldout_calibration.json"
-    t4_csv = runs_dir / "table4_no_query_untouched.csv"
+    test_csv = runs_dir / "cloud_iaas_test.csv"
+    para_csv = runs_dir / "paraphrase_ablation.csv"
+    sweep_csv = runs_dir / "model_sweep.csv"
+    summary_json = runs_dir / "summary.json"
+    cal_json = runs_dir / "heldout_calibration.json"
+    t4_csv = tmp_path / "tables" / "table4_no_query_untouched.csv"
     assert test_csv.exists()
     assert para_csv.exists()
     assert sweep_csv.exists()
@@ -115,7 +115,7 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
         str(locked_json),
     )
     assert r_drift.returncode == 0, r_drift.stderr
-    drift_csv = runs_dir / "stage4_wsdream2_real_drift.csv"
+    drift_csv = runs_dir / "wsdream2_real_drift.csv"
     assert drift_csv.exists()
     drift_df = pd.read_csv(drift_csv)
     assert not bool(drift_df["is_synthetic_data"].any())
@@ -124,17 +124,17 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
 
     r_stab = _run_exp("08_eval_stability.py", "--dry-run", "--runs-dir", str(runs_dir))
     assert r_stab.returncode == 0, r_stab.stderr
-    stab_csv = runs_dir / "stage4_cloud_iaas_stability.csv"
+    stab_csv = runs_dir / "cloud_iaas_stability.csv"
     assert stab_csv.exists()
     stab_df = pd.read_csv(stab_csv)
     assert not bool(stab_df["is_synthetic_data"].any())
 
-    if (PROJECT_ROOT / "results" / "runs" / "stage1_cloud_iaas_baselines.csv").exists():
+    if (PROJECT_ROOT / "results" / "runs" / "cloud_iaas_test.csv").exists():
         r_fig = subprocess.run(
             [
                 sys.executable,
                 "-m",
-                "cascade_qos.analysis.stage_figures",
+                "scripts.analysis.stage_figures",
                 "--runs-dir",
                 str(PROJECT_ROOT / "results" / "runs"),
                 "--figures-dir",
@@ -155,5 +155,6 @@ def test_stage4_uses_cascade_controller_and_drift_reproducible(tmp_path):
         )
         assert r_fig.returncode == 0, r_fig.stderr
         assert (tmp_path / "fig_p" / "fig5_wsdream2_real_drift.png").exists()
-        assert (tmp_path / "tab_p" / "table3_drift_summary.tex").exists()
+        assert (tmp_path / "tab_p" / "table3_drift_summary.csv").exists()
+        assert not (tmp_path / "tab_p" / "table3_drift_summary.tex").exists()
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -11,17 +12,23 @@ import numpy as np
 import pandas as pd
 from tabulate import tabulate
 
-from cascade_qos.config import load_config
-from cascade_qos.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
-from cascade_qos.data.tasks import CLOUD_IAAS_TASKS
-from cascade_qos.eval.metrics import ndcg_at_k, regret, weight_cosine_similarity, weight_mae
-from cascade_qos.mcdm.dispatch import score_pool
-from cascade_qos.tiers.rate_limit import RateLimiter
-from cascade_qos.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
-from cascade_qos.tiers.tier1_cache import Tier1DecisionCache, schema_hash
-from cascade_qos.tiers.tier1_gemini_decision import GeminiDecisionModel
-from cascade_qos.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
-from cascade_qos.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from _common import build_t1_cloud_model
+from _dry_run import DryRunEmbedder, DryRunSystem1
+from scripts.config import load_config
+from scripts.data.cloud_iaas import load_cloud_iaas_normalized, sample_cloud_iaas_pool
+from scripts.data.tasks import CLOUD_IAAS_TASKS
+from scripts.eval.metrics import ndcg_at_k, regret, weight_cosine_similarity, weight_mae
+from scripts.mcdm.dispatch import score_pool
+from scripts.tiers.rate_limit import RateLimiter
+from scripts.tiers.tier0_index import SemanticIndex, SentenceTransformerEmbedder
+from scripts.tiers.tier1_cache import Tier1DecisionCache, schema_hash
+from scripts.tiers.tier1_gemini_decision import GeminiDecisionModel
+from scripts.tiers.tier1_local_embed import DEFAULT_CLOUD_IAAS_ARCHETYPES
+from scripts.types import CLOUD_IAAS_ATTRIBUTE_COLUMNS, CandidatePool
 
 CLOUD_IAAS_PARAPHRASES: Dict[str, List[str]] = {
     "iaas_easy_01": [
@@ -126,14 +133,17 @@ CLOUD_IAAS_PARAPHRASES: Dict[str, List[str]] = {
 def main() -> int:
     parser = argparse.ArgumentParser(description="Stage 3: Tier 0 SemanticIndex + Tier 1 GeminiDecisionModel on cloud_iaas.")
     parser.add_argument("--config", default="config.yaml")
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--n-pools", type=int, default=None)
     parser.add_argument("--pool-size", type=int, default=None)
     parser.add_argument("--similarity-threshold", type=float, default=None)
-    parser.add_argument("--cache-path", default="results/cache/tier1_decision_cache.jsonl")
+    parser.add_argument("--runs-dir", type=str, default=None)
+    parser.add_argument("--cache-path", default=None)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    n_pools = args.n_pools if args.n_pools is not None else cfg.cloud_iaas.n_pools
+    cache_path = args.cache_path or cfg.paths.t1_cache_path
+    n_pools = args.n_pools if args.n_pools is not None else (2 if args.dry_run else cfg.cloud_iaas.n_pools)
     pool_size = args.pool_size if args.pool_size is not None else cfg.cloud_iaas.pool_size
     base_seed = cfg.cloud_iaas.seed
     sim_thr = args.similarity_threshold if args.similarity_threshold is not None else cfg.cascade.similarity_threshold
@@ -151,29 +161,24 @@ def main() -> int:
     tool_menu = tuple(cfg.agent.tool_menu)
     s_hash = schema_hash(archetypes, attrs)
 
-    embedder = SentenceTransformerEmbedder(cfg.cascade.embedder_model)
-    embedder.warmup()
-    rl = RateLimiter(cfg.rate_limit.tier1_min_interval_s)
-    model = GeminiDecisionModel(
-        model_id=cfg.cascade.gemini_decision_model,
-        api_version=cfg.cascade.gemini_decision_api_version,
-        api_key_env=cfg.cascade.gemini_decision_api_key_env,
-        mode="choice",
-        confidence_agg="mean",
-        qos_archetypes=archetypes,
-        rate_limiter=rl,
-        max_retries=cfg.rate_limit.max_retries,
-        backoff_base_s=cfg.rate_limit.backoff_base_s,
-        backoff_max_s=cfg.rate_limit.backoff_max_s,
-    )
-    t1_cache = Tier1DecisionCache(args.cache_path)
-    t1_unit_cost = cfg.pricing.tier1_per_1k_calls_usd / 1000.0
-
-    score_pool(pools[0], {c: 1.0 / len(attrs) for c in attrs}, "weighted_sum")
-
     rows: List[Dict[str, Any]] = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
+        if args.dry_run:
+            embedder: Any = DryRunEmbedder()
+            model: Any = DryRunSystem1(confidence=0.75)
+            model.model_id = "dry_run_t1"
+            model.mode = "choice"
+            t1_cache = Tier1DecisionCache(tmp_dir / "t1_cache.jsonl")
+        else:
+            embedder = SentenceTransformerEmbedder(cfg.cascade.embedder_model)
+            embedder.warmup()
+            model = build_t1_cloud_model(cfg, archetypes)
+            t1_cache = Tier1DecisionCache(cache_path)
+        t1_unit_cost = cfg.pricing.tier1_per_1k_calls_usd / 1000.0
+
+        score_pool(pools[0], {c: 1.0 / len(attrs) for c in attrs}, "weighted_sum")
+
         warm_idx_path = tmp_dir / "cloud_iaas_warm_index.db"
         warm_idx = SemanticIndex(warm_idx_path, embedder)
 
@@ -219,7 +224,7 @@ def main() -> int:
                         "tier_used": tier_used,
                         "t0_hit": int(tier_used == "index"),
                         "regret": reg,
-                        "top1_hit": int(reg <= 1e-9),
+                        "top1_hit": int(reg <= cfg.eval.top1_hit_regret_tol),
                         "ndcg@5": ndcg5,
                         "w_cos_sim": cos_sim,
                         "w_mae": mae,
@@ -277,19 +282,19 @@ def main() -> int:
                         "tier_used": tier_used,
                         "t0_hit": int(tier_used == "index"),
                         "regret": reg,
-                        "top1_hit": int(reg <= 1e-9),
+                        "top1_hit": int(reg <= cfg.eval.top1_hit_regret_tol),
                         "ndcg@5": ndcg5,
                         "w_cos_sim": cos_sim,
                         "w_mae": mae,
                         "confidence": conf,
                         "latency_ms": lat_ms,
                         "t1_cost_usd": cost_usd,
-                        "write_back_poison": int(tier_used == "index" and reg > 0.01),
+                        "write_back_poison": int(tier_used == "index" and reg > cfg.eval.write_back_poison_regret_threshold),
                         "is_synthetic_data": False,
                     }
                 )
 
-    runs_dir = Path(cfg.paths.runs_dir)
+    runs_dir = Path(args.runs_dir) if args.runs_dir else Path(cfg.paths.runs_dir)
     runs_dir.mkdir(parents=True, exist_ok=True)
     out_path = runs_dir / "stage3_cloud_iaas_indexer_decision.csv"
     df = pd.DataFrame(rows)

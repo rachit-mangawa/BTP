@@ -3,9 +3,9 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from cascade_qos.data.tasks import TASK_LOOKUP_TABLE
-from cascade_qos.eval.drift import simulate_drift_sequence
-from cascade_qos.eval.metrics import (
+from scripts.data.tasks import TASK_LOOKUP_TABLE
+from scripts.eval.drift import simulate_drift_sequence
+from scripts.eval.metrics import (
     adaptation_lag,
     cost_quality_curve,
     cumulative_drift_regret,
@@ -21,8 +21,8 @@ from cascade_qos.eval.metrics import (
     tier_traffic_split,
     top1_hit_rate,
 )
-from cascade_qos.mcdm.topsis import topsis
-from cascade_qos.types import QWS_ATTRIBUTE_COLUMNS, CandidatePool
+from scripts.mcdm.topsis import topsis
+from scripts.types import QWS_ATTRIBUTE_COLUMNS, CandidatePool
 
 
 def test_metrics_edge_cases(synthetic_qws_normalized):
@@ -63,7 +63,7 @@ def test_metrics_edge_cases(synthetic_qws_normalized):
 
 
 def test_expected_calibration_error_and_brier_score():
-    from cascade_qos.eval.metrics import binary_expected_calibration_error, brier_score
+    from scripts.eval.metrics import binary_expected_calibration_error, brier_score
 
     assert binary_expected_calibration_error([0.0, 1.0], [0.0, 1.0]) == pytest.approx(0.0)
     assert brier_score([0.0, 1.0], [0.0, 1.0]) == pytest.approx(0.0)
@@ -72,7 +72,7 @@ def test_expected_calibration_error_and_brier_score():
 
 
 def test_mcdm_oracle_uses_common_utility_scale(synthetic_qws_normalized):
-    from cascade_qos.eval.metrics import best_per_pool_oracle_utility
+    from scripts.eval.metrics import best_per_pool_oracle_utility
 
     sample_cols = QWS_ATTRIBUTE_COLUMNS
     sample_pool = CandidatePool(synthetic_qws_normalized.iloc[:15].copy(), sample_cols)
@@ -92,7 +92,7 @@ def test_mcdm_oracle_uses_common_utility_scale(synthetic_qws_normalized):
 
 def test_pareto_hypervolume_uses_locked_nadir():
     import numpy as np
-    from cascade_qos.eval.metrics import pareto_hypervolume
+    from scripts.eval.metrics import pareto_hypervolume
 
     nadir = (0.10, 0.30, 1000.0)  # locked (regret, cost_per_1k, p95_ms)
     hv1 = pareto_hypervolume(np.array([[0.01, 0.05, 50.0]]), nadir)
@@ -107,7 +107,7 @@ def test_pareto_hypervolume_uses_locked_nadir():
 
 
 def test_holm_bonferroni_monotonic():
-    from cascade_qos.eval.metrics import holm_bonferroni
+    from scripts.eval.metrics import holm_bonferroni
 
     adj = holm_bonferroni([0.001, 0.04, 0.03])
     assert adj[0] <= adj[2] <= adj[1]
@@ -116,7 +116,7 @@ def test_holm_bonferroni_monotonic():
 
 
 def test_compute_regret_vector_and_composite_profiles():
-    from cascade_qos.eval.metrics import composite_regret_profiles, compute_regret_vector
+    from scripts.eval.metrics import composite_regret_profiles, compute_regret_vector
 
     vec = compute_regret_vector(
         quality_regret=0.05,
@@ -155,7 +155,7 @@ def test_compute_regret_vector_and_composite_profiles():
 
 
 def test_cliffs_delta_and_paired_median_ci():
-    from cascade_qos.eval.metrics import cliffs_delta, paired_median_diff_ci
+    from scripts.eval.metrics import cliffs_delta, paired_median_diff_ci
 
     assert cliffs_delta([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]) == pytest.approx(0.0)
     assert cliffs_delta([10.0, 11.0], [1.0, 2.0]) == pytest.approx(1.0)
@@ -169,7 +169,7 @@ def test_cliffs_delta_and_paired_median_ci():
 
 
 def test_token_latency_summary_and_pricing():
-    from cascade_qos.eval.metrics import PRICING_TABLE_DATED, summarize_token_latency_cost
+    from scripts.eval.metrics import PRICING_TABLE_DATED, summarize_token_latency_cost
 
     assert "2026-12" in PRICING_TABLE_DATED
     summary = summarize_token_latency_cost(
@@ -187,8 +187,8 @@ def test_token_latency_summary_and_pricing():
 
 
 def test_build_no_query_untouched_table_and_export(tmp_path):
-    from cascade_qos.analysis.stage_figures import export_no_query_untouched_table
-    from cascade_qos.eval.metrics import build_no_query_untouched_table
+    from scripts.analysis.stage_figures import export_no_query_untouched_table
+    from scripts.eval.metrics import build_no_query_untouched_table
 
     regimes = {
         "stable": pd.DataFrame(
@@ -218,8 +218,9 @@ def test_build_no_query_untouched_table_and_export(tmp_path):
     assert tbl.loc[tbl["regime"] == "drift", "p99_latency_ms"].iloc[0] > 400.0
 
     written = export_no_query_untouched_table(regimes, tmp_path)
-    assert any(p.name == "table4_no_query_untouched.tex" and p.exists() for p in written)
+    assert written == [tmp_path / "table4_no_query_untouched.csv"]
     assert (tmp_path / "table4_no_query_untouched.csv").exists()
+    assert not (tmp_path / "table4_no_query_untouched.tex").exists()
 
     # Missing telemetry columns must yield NaN rather than silently reporting 100% compliance / 0 regret
     import math
@@ -233,7 +234,7 @@ def test_build_no_query_untouched_table_and_export(tmp_path):
 
 
 def test_crc_raw_scores_alpha_005_feasible():
-    from cascade_qos.eval.metrics import crc_threshold_raw
+    from scripts.eval.metrics import crc_threshold_raw
 
     # 50 calibration families with 1 error -> (1 + 1) / 51 = 0.0392 <= 0.05
     tau = crc_threshold_raw(confs=[0.5] * 5 + [0.8] * 45, losses=[1.0] + [0.0] * 49, alpha=0.05)
@@ -242,7 +243,7 @@ def test_crc_raw_scores_alpha_005_feasible():
 
 
 def test_crc_threshold_raw_edge_cases():
-    from cascade_qos.eval.metrics import crc_threshold_raw
+    from scripts.eval.metrics import crc_threshold_raw
 
     # Low-conf items have errors, high-conf items are clean -> selects 0.8
     tau = crc_threshold_raw(confs=[0.5] * 5 + [0.8] * 45, losses=[1.0] * 5 + [0.0] * 45, alpha=0.05)

@@ -4,11 +4,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from cascade_qos.mcdm.dispatch import ACTION_DISPATCH, score_pool
-from cascade_qos.mcdm.skyline import skyline, skyline_then_topsis
-from cascade_qos.mcdm.topsis import rank_topsis, topsis
-from cascade_qos.mcdm.weighted_sum import rank_weighted_sum, weighted_sum
-from cascade_qos.types import CandidatePool
+from scripts.mcdm.dispatch import ACTION_DISPATCH, score_pool
+from scripts.mcdm.skyline import skyline, skyline_then_topsis
+from scripts.mcdm.topsis import rank_topsis, topsis
+from scripts.mcdm.weighted_sum import rank_weighted_sum, weighted_sum
+from scripts.types import CandidatePool
 
 
 def test_weighted_sum_exact_and_validation(small_2attr_pool):
